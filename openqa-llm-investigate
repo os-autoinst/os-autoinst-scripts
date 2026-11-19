@@ -31,7 +31,13 @@ from openqa_llm_investigate.commits import commits_section
 from openqa_llm_investigate.history import fetch_rows, is_reviewed, unreviewed_runs
 from openqa_llm_investigate.http import AnalyzerError, NoFailedModulesError, OpenQA
 from openqa_llm_investigate.text import redact
-from openqa_llm_investigate.verdict import BISECT_RE, bisect_verdict, enforce_history_rules, restart_verdict
+from openqa_llm_investigate.verdict import (
+    BISECT_LABEL_RE,
+    bisect_verdict,
+    enforce_history_rules,
+    normalize_verdict,
+    restart_verdict,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -683,11 +689,11 @@ def _drop_placeholder_reasons(verdict: str) -> str:
 
 
 def _enforce_bisect_rule(verdict: str, same_module_failures: int) -> str:
-    """Rewrite the BISECT verdict to NO if other jobs fail in the same module; small models ignore that rule."""
+    """Rewrite the BISECT line to NO if other jobs fail in the same module; small models ignore that rule."""
     if not same_module_failures:
         return verdict
     no = f"BISECT: NO \u2014 {same_module_failures} other job(s) in this build fail in the same module"
-    return "\n".join(no if BISECT_RE.match(ln) else ln for ln in verdict.splitlines())
+    return "\n".join(no if BISECT_LABEL_RE.match(ln) else ln for ln in verdict.splitlines())
 
 
 def _counted_run(job: dict[str, Any]) -> bool:
@@ -1053,6 +1059,7 @@ def _perform_investigation(client: httpx.Client, base_url: str, job_id: str, opt
     lines, brief, verdict, cut_notes = _chat_with_retry(
         client, opts, stats, _Prompt(prompt, cut_notes), _prompt_builder(job, analysis, stats, opts)
     )
+    verdict = normalize_verdict(verdict)
     verdict = _enforce_bisect_rule(_drop_placeholder_reasons(verdict), stats["same_module_failures"])
     verdict = enforce_history_rules(verdict, stats["streak"])
     bisect = bisect_verdict(verdict)
