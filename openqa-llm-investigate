@@ -34,8 +34,10 @@ from openqa_llm_investigate.text import redact
 from openqa_llm_investigate.verdict import (
     BISECT_LABEL_RE,
     bisect_verdict,
+    classification,
     enforce_history_rules,
     normalize_verdict,
+    render_verdict_lines,
     restart_verdict,
 )
 
@@ -55,6 +57,8 @@ COMMENT_FOOTER = (
     "[openqa-llm-investigate](https://github.com/os-autoinst/os-autoinst-scripts/blob/master/openqa-llm-investigate)."
     " flag:verbatim"
 )
+# BISECT and Restart are openQA-specific jargon, so the comment spells out what each one does
+VERDICT_LEGEND = "\n\n*BISECT gates an automatic bisect run, Restart recommends a rerun.*"
 OUTAGE_HINT = "\n(Note: {build_failures} failures across this build alone do not show a backend infrastructure outage.)"
 INTRO_TEMPLATE = """You are analyzing an openQA test run failure.
 Job details:
@@ -112,8 +116,8 @@ BISECT decides whether 'openqa-investigate' should schedule further bisect tests
   error or test assertion failure (e.g., 'actual size fits X: fail', 'command not found', 'segmentation fault'),
   it strongly points to a new regression. Answer BISECT: YES.
 
-Restart decides whether the job should be restarted automatically. Answer Restart: YES only if the failure looks
-transient (flaky timing, network, worker or external service) so that a rerun is likely to pass, else Restart: NO.
+Restart says whether a rerun of the job is likely to pass. Answer Restart: YES only if the failure looks
+transient (flaky timing, network, worker or external service), else Restart: NO.
 """
 
 NO_LAST_GOOD_QUESTION = (
@@ -1023,6 +1027,32 @@ def _hook_target(verdict: str, url: str, *, bisect: bool | None) -> str | None:
     return f"retry:{url}" if restart_verdict(verdict) else None
 
 
+def _ask_verdicts(
+    client: httpx.Client,
+    opts: Options,
+    stats: dict[str, Any],
+    prompt: _Prompt,
+    rebuild_prompt: Callable[[int], _Prompt],
+) -> tuple[str, str, str, list[str]]:
+    """Return the module lines, the brief summary, the verdict and the cut notes, normalized.
+
+    A copied placeholder reason and a YES that the history or the other jobs in the module rule out are rewritten.
+    """
+    lines, brief, verdict, cut_notes = _chat_with_retry(client, opts, stats, prompt, rebuild_prompt)
+    normalized = normalize_verdict(verdict)
+    if normalized != verdict:
+        log.info("Job %s: normalized the verdict reply %.100r to %.100r", opts.job_id, verdict, normalized)
+    verdict = _enforce_bisect_rule(_drop_placeholder_reasons(normalized), stats["same_module_failures"])
+    return lines, brief, enforce_history_rules(verdict, stats["streak"]), cut_notes
+
+
+def _comment_body(verdict: str, lines: str, brief: str, notes: str) -> str:
+    """Assemble the comment: classification in the header, verdict lines as list items, notes on the gaps."""
+    cls = classification(verdict)
+    header = f"{COMMENT_MARKER} {cls}" if cls else COMMENT_MARKER
+    return f"{header}\n\n{lines}\n\n{brief}\n\n{render_verdict_lines(verdict, VERDICT_LEGEND)}{notes}"
+
+
 def _perform_investigation(client: httpx.Client, base_url: str, job_id: str, opts: Options) -> None:
     comments = [] if opts.print_prompt else fetch_json(client, f"{base_url}/api/v1/jobs/{job_id}/comments", default=[])
     if (
@@ -1056,12 +1086,9 @@ def _perform_investigation(client: httpx.Client, base_url: str, job_id: str, opt
         typer.echo("\n\n".join(f"===== Prompt {i}/3 =====\n{p}" for i, p in enumerate(prompts, 1)))
         return
 
-    lines, brief, verdict, cut_notes = _chat_with_retry(
+    lines, brief, verdict, cut_notes = _ask_verdicts(
         client, opts, stats, _Prompt(prompt, cut_notes), _prompt_builder(job, analysis, stats, opts)
     )
-    verdict = normalize_verdict(verdict)
-    verdict = _enforce_bisect_rule(_drop_placeholder_reasons(verdict), stats["same_module_failures"])
-    verdict = enforce_history_rules(verdict, stats["streak"])
     bisect = bisect_verdict(verdict)
     if bisect is None:
         log.info(
@@ -1074,9 +1101,7 @@ def _perform_investigation(client: httpx.Client, base_url: str, job_id: str, opt
     if target := _hook_target(verdict, f"{base_url}/tests/{job_id}", bisect=bisect):
         typer.echo(target)
 
-    comment = (
-        f"{COMMENT_MARKER}\n\n{lines}\n\n{brief}\n\n{verdict}{_comment_notes(cut_notes, opts, job_found=job_found)}"
-    )
+    comment = _comment_body(verdict, lines, brief, _comment_notes(cut_notes, opts, job_found=job_found))
     if opts.dry or bisect is not None:
         _post_summary(client, base_url, job_id, comment, opts)
 
