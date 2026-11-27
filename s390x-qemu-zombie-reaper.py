@@ -516,17 +516,38 @@ def recover_for_jobs(host: str, jobs: list[int], config: ReaperConfig, *, host_d
     return True
 
 
+def restart_error(output: str) -> str | None:
+    """Return None if openQA accepted a restart request, else the error it reported."""
+    if not output:
+        return "no response from openqa-cli"
+    decoded: object = None
+    with contextlib.suppress(json.JSONDecodeError):
+        decoded = json.loads(output)
+    if not isinstance(decoded, dict):
+        return f"unexpected response: {output[:80]}"
+    errors = decoded.get("errors")
+    return " ".join(map(str, errors)) if errors else None
+
+
 def restart_failed_jobs(jobs: list[int], config: ReaperConfig) -> None:
-    """Restart jobs that have failed."""
+    """Restart jobs that have failed and report what happened to each of them."""
+    restarted = skipped = failed = 0
     for job_id in jobs:
         if not should_restart_job(job_id, verbose=config.verbose):
+            skipped += 1
             continue
         retrigger_cmd = f"openqa-cli api --osd -X POST jobs/{job_id}/restart"
         if config.dry_run:
             print(f"[DRY-RUN] Would execute: {retrigger_cmd}")
+            continue
+        print(f"Retriggering job {job_id}...")
+        error = restart_error(run_cmd(retrigger_cmd, verbose=config.verbose, timeout=config.cmd_timeout))
+        if error:
+            failed += 1
+            print(f"Could not restart job {job_id}: {error}")
         else:
-            print(f"Retriggering job {job_id}...")
-            run_cmd(retrigger_cmd, verbose=config.verbose, timeout=config.cmd_timeout)
+            restarted += 1
+    print(f"Restarted {restarted} job(s), skipped {skipped}, failed {failed}.")
 
 
 def trigger_actions(
