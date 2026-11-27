@@ -42,6 +42,50 @@ def test_get_running_jobs(mocker: MockerFixture) -> None:
 
 
 @pytest.mark.parametrize(
+    ("output", "expected"),
+    [
+        ('{"id": 124, "job": {"id": 101}}', None),
+        (
+            '{"errors": ["Job 101 is not finished", "No job IDs specified"]}',
+            "Job 101 is not finished No job IDs specified",
+        ),
+        ("", "no response from openqa-cli"),
+        ("Service Unavailable", "unexpected response: Service Unavailable"),
+        ("x" * 100, f"unexpected response: {'x' * 80}"),
+        ('["not", "an", "object"]', 'unexpected response: ["not", "an", "object"]'),
+    ],
+    ids=["accepted", "errors_reported", "no_output", "not_json", "not_json_truncated", "json_without_object"],
+)
+def test_restart_error(output: str, expected: str | None) -> None:
+    assert reaper.restart_error(output) == expected
+
+
+def test_restart_failed_jobs_reports_each_outcome(mocker: MockerFixture, capsys: pytest.CaptureFixture[str]) -> None:
+    mocker.patch("reaper.should_restart_job", side_effect=[True, False, True, True])
+    mocker.patch(
+        "reaper.run_cmd",
+        side_effect=['{"id": 105}', '{"errors": ["Job 103 is not finished"]}', ""],
+    )
+    reaper.restart_failed_jobs([101, 102, 103, 104], reaper.ReaperConfig(verbose=False))
+    captured = capsys.readouterr().out
+    assert "Retriggering job 101..." in captured
+    assert "Retriggering job 102..." not in captured
+    assert "Could not restart job 103: Job 103 is not finished" in captured
+    assert "Could not restart job 104: no response from openqa-cli" in captured
+    assert "Restarted 1 job(s), skipped 1, failed 2." in captured
+
+
+def test_restart_failed_jobs_dry_run_counts_nothing(mocker: MockerFixture, capsys: pytest.CaptureFixture[str]) -> None:
+    mock_run_cmd = mocker.patch("reaper.run_cmd")
+    mocker.patch("reaper.should_restart_job", return_value=True)
+    reaper.restart_failed_jobs([101], reaper.ReaperConfig(dry_run=True))
+    captured = capsys.readouterr().out
+    assert "[DRY-RUN] Would execute: openqa-cli api --osd -X POST jobs/101/restart" in captured
+    assert "Restarted 0 job(s), skipped 0, failed 0." in captured
+    mock_run_cmd.assert_not_called()
+
+
+@pytest.mark.parametrize(
     ("dry_run", "jobs", "reboot_method", "expected_calls", "expected_cmd"),
     [
         (
@@ -98,7 +142,7 @@ def test_trigger_actions(
     expected_calls: list[str],
     expected_cmd: str | None,
 ) -> None:
-    mock_run_cmd = mocker.patch("reaper.run_cmd")
+    mock_run_cmd = mocker.patch("reaper.run_cmd", return_value='{"id": 124}')
     mocker.patch("reaper.wait_for_host", return_value=True)
     mocker.patch("time.sleep")
     mocker.patch("reaper.should_restart_job", return_value=True)
@@ -169,7 +213,7 @@ def test_trigger_actions_custom_limits(
     mocker: MockerFixture,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    mocker.patch("reaper.run_cmd")
+    mocker.patch("reaper.run_cmd", return_value='{"id": 124}')
     mock_wait = mocker.patch("reaper.wait_for_host", return_value=True)
     mock_sleep = mocker.patch("time.sleep")
     mocker.patch("reaper.should_restart_job", return_value=True)
@@ -682,7 +726,7 @@ def test_handle_host_unreachable_past_deadline_recovers_via_hmc_without_ssh_rebo
         "reaper.run_cmd",
         side_effect=[
             '{"workers": [{"properties": {"WORKER_CLASS": "qemu_s390x,s390zl13"}, "jobid": 123}]}',
-            "",
+            '{"id": 124}',
         ],
     )
     reaper.handle_host(HOST, reaper.ReaperConfig(verbose=False))
