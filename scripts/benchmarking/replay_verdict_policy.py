@@ -28,7 +28,10 @@ import httpx  # ruff: ignore[module-import-not-at-top-of-file]
 
 from openqa_llm_investigate.analysis import analyze_job  # ruff: ignore[module-import-not-at-top-of-file]
 from openqa_llm_investigate.http import AnalyzerError, OpenQA  # ruff: ignore[module-import-not-at-top-of-file]
-from scripts.benchmarking.run_investigate_eval import write_report  # ruff: ignore[module-import-not-at-top-of-file]
+from scripts.benchmarking.run_investigate_eval import (  # ruff: ignore[module-import-not-at-top-of-file]
+    OPENQA_TEST_URL,
+    write_report,
+)
 from scripts.benchmarking.score_verdicts import (  # ruff: ignore[module-import-not-at-top-of-file]
     Bootstrap,
     ClusterKeys,
@@ -306,14 +309,16 @@ def format_spot_check(rows: Sequence[dict[str, Any]], test_names: dict[int, str]
     lines = [
         "# Spot check of the disputed class (v2)",
         "",
-        "Rows where the model answered `Product bug` and the audited label says `Test issue`. Fill the",
-        "`Verdict` column with `product`, `test` or `infra`: the class the job's own evidence supports.",
+        "Rows where the model answered `Product bug` and the audited label says `Test issue`, lowest job id",
+        "first. Read each job's log and fill the `Verdict` column with `product`, `test` or `infra`: the class",
+        "the job's own evidence supports, regardless of the label and of the model.",
         "",
         header,
         "|" + "---|" * len(SPOT_CHECK_COLUMNS),
     ]
     lines.extend(
-        f"| {row['job_id']} | {test_names.get(int(row['job_id']), '')} | {row['reference']} "
+        f"| [{row['job_id']}]({OPENQA_TEST_URL.format(job_id=row['job_id'])}) "
+        f"| {test_names.get(int(row['job_id']), '')} | {row['reference']} "
         f"| {', '.join(row['signatures']) or 'none'} | |"
         for row in rows
     )

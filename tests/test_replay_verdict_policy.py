@@ -252,12 +252,12 @@ def test_disputed_rows_takes_the_lowest_job_ids_of_the_disputed_class() -> None:
 def test_format_spot_check_has_one_row_per_disputed_job() -> None:
     text = replay_verdict_policy.format_spot_check([_row(3, "test", None, ["needle-mismatch"])], {3: "gnome"})
     assert "| Job | Test | Ticket | Signature | Verdict |" in text
-    assert "| 3 | gnome | poo#3 | needle-mismatch | |" in text
+    assert "| [3](https://openqa.opensuse.org/tests/3) | gnome | poo#3 | needle-mismatch | |" in text
 
 
 def test_format_spot_check_marks_a_row_without_a_signature() -> None:
     text = replay_verdict_policy.format_spot_check([_row(3, "test", None)], {})
-    assert "| 3 |  | poo#3 | none | |" in text
+    assert "| [3](https://openqa.opensuse.org/tests/3) |  | poo#3 | none | |" in text
 
 
 @pytest.fixture
@@ -308,7 +308,7 @@ def test_main_writes_the_report_and_the_spot_check(files: dict[str, pathlib.Path
     markdown, spot_check = files["dir"] / "report.md", files["dir"] / "spot.md"
     _run(files, "--control", str(files["control"]), "--markdown", str(markdown), "--spot-check", str(spot_check))
     assert markdown.read_text().startswith("## Rule replay")
-    assert "| 3 | gnome | poo#3 | needle-mismatch | |" in spot_check.read_text()
+    assert "| [3](https://openqa.opensuse.org/tests/3) | gnome | poo#3 | needle-mismatch | |" in spot_check.read_text()
 
 
 def test_main_fails_offline_on_a_missing_analysis(files: dict[str, pathlib.Path]) -> None:
