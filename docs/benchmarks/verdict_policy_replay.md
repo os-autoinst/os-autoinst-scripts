@@ -104,8 +104,39 @@ incumbent, 95% CI [+0.0, +20.2]; it wins 14 rows the model loses and loses 6.
 
 ## Spot check
 
-<!--SPOTCHECK-->
+`tests/data/spot_check_v2.md` holds the 20 lowest job ids of the 33 disputed rows — the rows the model answered
+`Product bug` while the audit labels them `Test issue` — each with its openQA test URL, its ticket reference,
+the signature the rule layer found and an empty `Verdict` column. Six of the 20 carry `needle-mismatch`, one
+carries `crash` (job 6169648, `boo#1275214`), thirteen carry none.
+
+Blocked: the `Verdict` column is filled by okurz, not generated. Re-check with
+`grep -c '| |$' tests/data/spot_check_v2.md`, which counts the rows still missing a verdict; recorded
+2026-11-29.
 
 ## Decision
 
-<!--DECISION-->
+**Recorded 2026-11-29: no rule layer is adopted.** The override arm's paired difference against the incumbent is
++9.5 points with a 95% CI of [+0.0, +20.2] once abstentions keep the model's answer. The lower bound touches
+zero and the point estimate (60.7%) stays under the ~63% an 84-ticket sample needs to separate a ~12-point
+effect, so the result is "not separable" rather than a win, and the rule alone (20.2% with 59 abstentions) is
+worse than either the incumbent or a constant answer.
+
+Alternatives considered and not run:
+
+| Alternative | Why not |
+|---|---|
+| Prompt variant with the needle rule spelled out | another 6.6 h model arm per variant, and H2 stays open: the rule is no better than the model on the rows where it fires |
+| A 200-ticket sample | 2.4x the corpus work and no evidence that more tickets carry the signature the 59 silent rows lack |
+| Ticket content at investigation time | the silent rows fail in commands whose ticket names the test-code cause, so this is the lever a follow-up plan decides on, not this one |
+
+The spot check above still earns its read: it separates "the labels are wrong" from "the analysis lacks the
+evidence", which decides whether a follow-up spends its effort on the dataset or on ticket retrieval.
+
+Redmine note for poo#210528, posted only on approval:
+
+> The offline replay on the audited 84-ticket sample does not separate a rule layer from the incumbent:
+> the rule alone answers 20.2% [11.9%, 28.6%] because 59 of 84 analyses carry no signature at all, and the
+> rule applied on top of the model reaches 60.7% [50.0%, 71.4%], a paired +9.5 points [+0.0, +20.2] against
+> the 51.2% incumbent. The decision on a policy layer is recorded as "not separable"; the 20-row human spot
+> check of the disputed class is prepared in `tests/data/spot_check_v2.md`.
+
