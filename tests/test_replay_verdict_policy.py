@@ -249,15 +249,135 @@ def test_disputed_rows_takes_the_lowest_job_ids_of_the_disputed_class() -> None:
     assert [row["job_id"] for row in replay_verdict_policy.disputed_rows(rows, control, 2)] == [3, 9]
 
 
-def test_format_spot_check_has_one_row_per_disputed_job() -> None:
-    text = replay_verdict_policy.format_spot_check([_row(3, "test", None, ["needle-mismatch"])], {3: "gnome"})
-    assert "| Job | Test | Ticket | Signature | Verdict |" in text
-    assert "| [3](https://openqa.opensuse.org/tests/3) | gnome | poo#3 | needle-mismatch | |" in text
+def _question(
+    number: int = 1,
+    job_id: int = 3,
+    recommendation: str = "test",
+    shape: str = "needle-mismatch",
+    signature: str = "needle-mismatch",
+) -> Any:
+    """Build one spot check question with the evidence a real row carries."""
+    return replay_verdict_policy.Question(
+        number=number,
+        job_id=job_id,
+        test_name="gnome",
+        ticket="poo#3",
+        ticket_summary="test fails in agama",
+        module="installation/agama",
+        failed_by="no candidate needle with tag(s) 'agama-root'",
+        signature=signature,
+        recommendation=recommendation,
+        shape=shape,
+    )
 
 
-def test_format_spot_check_marks_a_row_without_a_signature() -> None:
-    text = replay_verdict_policy.format_spot_check([_row(3, "test", None)], {})
-    assert "| [3](https://openqa.opensuse.org/tests/3) |  | poo#3 | none | |" in text
+def test_recommendation_reads_a_needle_as_a_test_shape() -> None:
+    assert replay_verdict_policy.recommendation(_analysis(NEEDLE)) == ("test", "needle-mismatch")
+
+
+def test_recommendation_reads_a_crash_as_a_product_shape() -> None:
+    assert replay_verdict_policy.recommendation(_analysis("Kernel panic\n")) == ("product", "crash")
+
+
+def test_recommendation_reads_a_missing_failing_step_as_the_opaque_shape() -> None:
+    analysis = _analysis("", modules="Found 1 failed module(s)\n\nFailed Module: x11/x\n\n")
+    assert replay_verdict_policy.recommendation(analysis) == ("test", "no-failing-step")
+
+
+def test_recommendation_reads_a_harness_assertion_as_a_test_shape() -> None:
+    analysis = _analysis('The module has been failed by: "test_certificates_are_present[bci/python3.11]" step.')
+    assert replay_verdict_policy.recommendation(analysis) == ("test", "harness-assertion")
+
+
+def test_recommendation_reads_a_test_scripts_own_script_as_a_product_shape() -> None:
+    analysis = _analysis('The module has been failed by: "./test_java.sh" command.')
+    assert replay_verdict_policy.recommendation(analysis) == ("product", "product-under-test")
+
+
+def test_recommendation_reads_a_test_script_as_a_product_shape() -> None:
+    analysis = _analysis('The module has been failed by: "./test.sh http://10.0.2.2:20000" command.')
+    assert replay_verdict_policy.recommendation(analysis) == ("product", "product-under-test")
+
+
+def test_ticket_summaries_reads_the_audit_cache(tmp_path: pathlib.Path) -> None:
+    (tmp_path / "poo_3.json").write_text(json.dumps({"summary": "test fails in agama"}))
+    summaries = replay_verdict_policy.ticket_summaries({"poo#3", "poo#4"}, tmp_path)
+    assert summaries == {"poo#3": "test fails in agama", "poo#4": ""}
+
+
+def test_questions_for_numbers_the_rows_and_uses_the_evidence() -> None:
+    rows = [_row(3, "test", None, ["needle-mismatch"]), _row(4, "test", None)]
+    test_script = 'The module has been failed by: "./test.sh http://10.0.2.2:20000" command.'
+    analyses = {"3": {"analysis": _analysis(NEEDLE)}, "4": {"analysis": _analysis(test_script)}}
+    questions = replay_verdict_policy.questions_for(rows, analyses, {3: "gnome"}, {})
+    assert [(q.number, q.recommendation, q.shape) for q in questions] == [
+        (1, "test", "needle-mismatch"),
+        (2, "product", "product-under-test"),
+    ]
+    assert questions[0].module == "console/java"
+    assert questions[1].failed_by == "./test.sh http://10.0.2.2:20000"
+
+
+def test_questions_for_names_a_missing_module_and_step() -> None:
+    questions = replay_verdict_policy.questions_for([_row(3, "test", None)], {"3": {"analysis": ""}}, {}, {})
+    assert (questions[0].module, questions[0].failed_by) == ("no failed module reported", "no failing step shown")
+    assert questions[0].recommendation == "test"
+
+
+def test_parse_answers_accepts_every_recommendation() -> None:
+    questions = [_question(1), _question(2, job_id=4, recommendation="product", shape="product-under-test")]
+    answers = replay_verdict_policy.parse_answers("yes", questions)
+    assert [a["verdict"] for a in answers] == ["test", "product"]
+    assert [a["unclear"] for a in answers] == [False, False]
+
+
+def test_parse_answers_overrides_only_the_named_rows() -> None:
+    questions = [_question(1), _question(2, job_id=4)]
+    answers = replay_verdict_policy.parse_answers("1a", questions)
+    assert [a["verdict"] for a in answers] == ["product", "test"]
+
+
+def test_parse_answers_flags_an_opaque_row_left_at_test() -> None:
+    questions = [_question(1, shape="no-failing-step", signature="none")]
+    assert replay_verdict_policy.parse_answers("yes", questions)[0]["unclear"] is True
+
+
+def test_parse_answers_rejects_a_row_outside_the_set() -> None:
+    with pytest.raises(ValueError, match="is not"):
+        replay_verdict_policy.parse_answers("5a", [_question(1)])
+
+
+def test_parse_answers_rejects_a_letter_outside_the_classes() -> None:
+    with pytest.raises(ValueError, match="is not"):
+        replay_verdict_policy.parse_answers("1d", [_question(1)])
+
+
+def test_load_answers_returns_nothing_without_a_file(tmp_path: pathlib.Path) -> None:
+    assert replay_verdict_policy.load_answers(tmp_path / "answers.json") == {}
+
+
+def test_load_answers_indexes_them_by_job_id(tmp_path: pathlib.Path) -> None:
+    path = tmp_path / "answers.json"
+    path.write_text(json.dumps([{"job_id": 3, "verdict": "test"}]))
+    assert replay_verdict_policy.load_answers(path) == {3: {"job_id": 3, "verdict": "test"}}
+
+
+def test_format_spot_check_leaves_the_verdict_column_empty_without_answers() -> None:
+    text = replay_verdict_policy.format_spot_check([_question()], {})
+    assert "| Job | Test | Ticket | Failed by | Ticket summary | Signature | Verdict |" in text
+    assert "agama-root" in text
+    assert text.rstrip().endswith("| needle-mismatch |  |")
+
+
+def test_format_spot_check_fills_the_recorded_verdict() -> None:
+    text = replay_verdict_policy.format_spot_check([_question()], {3: {"job_id": 3, "verdict": "product"}})
+    assert text.rstrip().endswith("| needle-mismatch | product |")
+
+
+def test_format_spot_check_escapes_a_pipe_in_a_cell() -> None:
+    question = _question()
+    escaped = replay_verdict_policy.Question(**{**question.__dict__, "ticket_summary": "a | b"})
+    assert "a \\| b" in replay_verdict_policy.format_spot_check([escaped], {})
 
 
 @pytest.fixture
@@ -308,7 +428,9 @@ def test_main_writes_the_report_and_the_spot_check(files: dict[str, pathlib.Path
     markdown, spot_check = files["dir"] / "report.md", files["dir"] / "spot.md"
     _run(files, "--control", str(files["control"]), "--markdown", str(markdown), "--spot-check", str(spot_check))
     assert markdown.read_text().startswith("## Rule replay")
-    assert "| [3](https://openqa.opensuse.org/tests/3) | gnome | poo#3 | needle-mismatch | |" in spot_check.read_text()
+    assert "| [3](https://openqa.opensuse.org/tests/3) | gnome | poo#3 | x |  | needle-mismatch |  |" in (
+        spot_check.read_text()
+    )
 
 
 def test_main_fails_offline_on_a_missing_analysis(files: dict[str, pathlib.Path]) -> None:
@@ -331,3 +453,45 @@ def test_main_fetches_the_missing_analyses_when_online(files: dict[str, pathlib.
         contextlib.redirect_stdout(io.StringIO()),
     ):
         assert replay_verdict_policy.main(args) == 0
+
+
+def test_main_interview_prints_the_questions(files: dict[str, pathlib.Path]) -> None:
+    files["sample"].write_text(json.dumps({"entries": [{"job_id": 3, "test_name": "gnome"}]}))
+    files["cache"].write_text(json.dumps({"3": {"analysis": _analysis(NEEDLE)}}))
+    files["control"].write_text(json.dumps({"jobs": [{"job_id": 3, "verdict": "product"}]}))
+    with contextlib.redirect_stdout(io.StringIO()) as stdout:
+        assert _run(files, "--control", str(files["control"]), "--interview") == 0
+    out = stdout.getvalue()
+    assert "- [1] [job 3]" in out
+    assert "poo#3" in out
+    assert "answer `b*`" in out
+    assert "## Rule replay" not in out
+
+
+def test_main_answer_records_the_verdicts_and_fills_the_spot_check(files: dict[str, pathlib.Path]) -> None:
+    files["sample"].write_text(json.dumps({"entries": [{"job_id": 3, "test_name": "gnome"}]}))
+    files["cache"].write_text(json.dumps({"3": {"analysis": _analysis(NEEDLE)}}))
+    files["control"].write_text(json.dumps({"jobs": [{"job_id": 3, "verdict": "product"}]}))
+    answers, spot_check = files["dir"] / "answers.json", files["dir"] / "spot.md"
+    _run(
+        files,
+        "--control",
+        str(files["control"]),
+        "--answer",
+        "1a",
+        "--answers",
+        str(answers),
+        "--spot-check",
+        str(spot_check),
+    )
+    assert json.loads(answers.read_text())[0]["verdict"] == "product"
+    assert spot_check.read_text().rstrip().endswith("| needle-mismatch | product |")
+
+
+def test_main_rejects_an_answer_outside_the_numbered_rows(files: dict[str, pathlib.Path]) -> None:
+    files["sample"].write_text(json.dumps({"entries": [{"job_id": 3, "test_name": "gnome"}]}))
+    files["cache"].write_text(json.dumps({"3": {"analysis": _analysis(NEEDLE)}}))
+    files["control"].write_text(json.dumps({"jobs": [{"job_id": 3, "verdict": "product"}]}))
+    answers = files["dir"] / "answers.json"
+    assert _run(files, "--control", str(files["control"]), "--answer", "9a", "--answers", str(answers)) == 1
+    assert not answers.exists()

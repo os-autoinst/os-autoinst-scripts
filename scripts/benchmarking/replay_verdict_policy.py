@@ -55,7 +55,14 @@ DEFAULT_SAMPLE = repo_root / "tests" / "data" / "eval_sample_v2_tickets.json"
 DEFAULT_CACHE = pathlib.Path("~/.cache/o3-config/verdict_policy_replay/analyses_v2.json").expanduser()
 USER_AGENT = "o3-llm-replay/1.0"
 REQUEST_TIMEOUT_SEC = 300
-SPOT_CHECK_COLUMNS = ("Job", "Ticket", "Signature", "Verdict")
+SPOT_CHECK_COLUMNS = ("Job", "Test", "Ticket", "Failed by", "Ticket summary", "Signature", "Verdict")
+ANSWER_LETTERS = dict(zip("abc", ("product", "test", "infra"), strict=True))
+DEFAULT_ANSWERS = repo_root / "tests" / "data" / "spot_check_v2_answers.json"
+DEFAULT_TICKET_CACHE = pathlib.Path("~/.cache/o3-config/audit_ticket_labels").expanduser()
+_ACCEPT_ALL = "yes"
+_FAILED_BY_RE = re.compile(r'The module has been failed by: "?([^"\n]+?)"? (?:command|needle check|step)\.')
+_MODULE_RE = re.compile(r"^Failed Module: (.+)$", re.MULTILINE)
+_HARNESS_RE = re.compile(r"\btest_[a-z0-9_]+(?![\w.])|\bzypper --terse vcmp\b")
 KEYS = ClusterKeys(prediction="verdict")
 BOOTSTRAP = Bootstrap()
 _MODULES_LINE_RE = re.compile(r"^Found \d+ (?:failed/softfailed|failed) module\(s\)$", re.MULTILINE)
@@ -303,29 +310,175 @@ def disputed_rows(rows: Sequence[dict[str, Any]], control: dict[int, str | None]
     return sorted(disputed, key=lambda row: int(row["job_id"]))[:limit]
 
 
-def format_spot_check(rows: Sequence[dict[str, Any]], test_names: dict[int, str]) -> str:
-    """Format the disputed rows as a table whose verdict column a human fills in."""
-    header = "| Job | Test | " + " | ".join(SPOT_CHECK_COLUMNS[1:]) + " |"
+@dataclass(frozen=True)
+class Question:
+    """One row of the spot check as the human sees it: the evidence, the shape and the pre-filled class."""
+
+    number: int
+    job_id: int
+    test_name: str
+    ticket: str
+    ticket_summary: str
+    module: str
+    failed_by: str
+    signature: str
+    recommendation: str
+    shape: str
+
+
+def recommendation(analysis: str) -> tuple[str, str]:
+    """Return the class and the shape name of one failure, read from the failure alone.
+
+    A needle mismatch is a screen expectation, a crash is the product stopping, an analysis without a failing
+    step is too opaque to classify and a test-harness assertion names test code; every other failure is a step
+    or command that exercised the product. `unclear` rows are reported under `test` because a failure nobody
+    can classify is a test issue before it is anything else.
+    """
+    policy = classify(analysis)
+    if policy.signatures:
+        first = next(signature for signature in SIGNATURES if signature.name == policy.signatures[0])
+        return first.cls, first.name
+    region = module_region(analysis)
+    if not _FAILED_BY_RE.search(region):
+        return "test", "no-failing-step"
+    if _HARNESS_RE.search(region):
+        return "test", "harness-assertion"
+    return "product", "product-under-test"
+
+
+def ticket_summaries(references: Iterable[str], cache: pathlib.Path) -> dict[str, str]:
+    """Return the ticket summary of each reference from the audit tool's cache, "" where it has none."""
+    summaries: dict[str, str] = {}
+    for reference in references:
+        path = cache / f"{reference.replace('#', '_')}.json"
+        try:
+            summaries[reference] = json.loads(path.read_text(encoding="utf-8")).get("summary", "")
+        except (OSError, ValueError):
+            summaries[reference] = ""
+    return summaries
+
+
+def questions_for(
+    rows: Sequence[dict[str, Any]],
+    analyses: dict[str, Any],
+    test_names: dict[int, str],
+    summaries: dict[str, str],
+) -> list[Question]:
+    """Return the disputed rows as numbered questions, lowest job id first, each with its pre-filled class."""
+    questions: list[Question] = []
+    for number, row in enumerate(rows, start=1):
+        region = module_region(analyses.get(str(row["job_id"]), {}).get("analysis") or "")
+        module = _MODULE_RE.search(region)
+        failed_by = _FAILED_BY_RE.search(region)
+        verdict, shape = recommendation(analyses.get(str(row["job_id"]), {}).get("analysis") or "")
+        questions.append(
+            Question(
+                number=number,
+                job_id=int(row["job_id"]),
+                test_name=test_names.get(int(row["job_id"]), ""),
+                ticket=row["reference"],
+                ticket_summary=summaries.get(row["reference"], ""),
+                module=module.group(1) if module else "no failed module reported",
+                failed_by=failed_by.group(1) if failed_by else "no failing step shown",
+                signature=", ".join(row["signatures"]) or "none",
+                recommendation=verdict,
+                shape=shape,
+            )
+        )
+    return questions
+
+
+def _letter(verdict: str) -> str:
+    return next(letter for letter, name in ANSWER_LETTERS.items() if name == verdict)
+
+
+def format_questions(questions: Sequence[Question]) -> str:
+    """Format the questions one per block: module, failing step and ticket summary, with the class pre-filled."""
+    lines = [
+        "Answer `yes` to accept every recommendation marked `*`, or name only the rows that differ, e.g.",
+        "`1b 3c`; `a` is product, `b` test, `c` infra. `unclear` is recorded for a row whose analysis shows no",
+        "failing step and that you leave at `test`.",
+        "",
+    ]
+    lines.extend(
+        f"- [{question.number}] [job {question.job_id}]({OPENQA_TEST_URL.format(job_id=question.job_id)}) "
+        f"`{question.test_name}` — `{question.module}` failed on `{question.failed_by}`; "
+        f'{question.ticket} "{question.ticket_summary}" — answer `{_letter(question.recommendation)}*` '
+        f"({question.recommendation}, shape `{question.shape}`)"
+        for question in questions
+    )
+    return "\n".join(lines) + "\n"
+
+
+def parse_answers(token: str, questions: Sequence[Question]) -> list[dict[str, Any]]:
+    """Read `yes` or `<number><letter>` pairs into one answer per question, rejecting anything else."""
+    answers = {
+        question.number: {
+            "job_id": question.job_id,
+            "recommended": question.recommendation,
+            "shape": question.shape,
+            "verdict": question.recommendation,
+        }
+        for question in questions
+    }
+    if token.strip().lower() != _ACCEPT_ALL:
+        for item in token.split():
+            match = re.fullmatch(r"(\d{1,2})([abc])", item.lower())
+            if not match or int(match.group(1)) not in answers:
+                message = f"{item!r} is not <number><a|b|c> within 1..{len(questions)}"
+                raise ValueError(message)
+            answers[int(match.group(1))]["verdict"] = ANSWER_LETTERS[match.group(2)]
+    return [
+        {**answer, "unclear": answer["verdict"] == "test" and answer["shape"] == "no-failing-step"}
+        for answer in answers.values()
+    ]
+
+
+def load_answers(path: pathlib.Path) -> dict[int, dict[str, Any]]:
+    """Return the recorded answers by job id, or nothing when the file does not exist."""
+    if not path.exists():
+        return {}
+    return {int(answer["job_id"]): answer for answer in json.loads(path.read_text(encoding="utf-8"))}
+
+
+def format_spot_check(questions: Sequence[Question], answers: dict[int, dict[str, Any]]) -> str:
+    """Format the disputed rows with the evidence each answer rests on and the recorded verdict."""
+    header = "| " + " | ".join(SPOT_CHECK_COLUMNS) + " |"
     lines = [
         "# Spot check of the disputed class (v2)",
         "",
         "Rows where the model answered `Product bug` and the audited label says `Test issue`, lowest job id",
-        "first. Read each job's log and fill the `Verdict` column with `product`, `test` or `infra`: the class",
-        "the job's own evidence supports, regardless of the label and of the model.",
+        "first, with the evidence the verdict rests on. `Verdict` is filled by okurz (see",
+        "`--interview`), not derived from the label or from the model.",
         "",
         header,
         "|" + "---|" * len(SPOT_CHECK_COLUMNS),
     ]
     lines.extend(
-        f"| [{row['job_id']}]({OPENQA_TEST_URL.format(job_id=row['job_id'])}) "
-        f"| {test_names.get(int(row['job_id']), '')} | {row['reference']} "
-        f"| {', '.join(row['signatures']) or 'none'} | |"
-        for row in rows
+        f"| [{question.job_id}]({OPENQA_TEST_URL.format(job_id=question.job_id)}) "
+        f"| {_cell(question.test_name)} | {question.ticket} | {_cell(question.failed_by)} "
+        f"| {_cell(question.ticket_summary)} | {question.signature} "
+        f"| {answers[question.job_id]['verdict'] if question.job_id in answers else ''} |"
+        for question in questions
     )
     return "\n".join(lines) + "\n"
 
 
-def main(argv: list[str] | None = None) -> int:
+def _cell(text: str) -> str:
+    return text.replace("|", "\\|")
+
+
+@dataclass
+class Inputs:
+    """What the sample, the labels and the analysis cache give the run."""
+
+    rows: list[dict[str, Any]]
+    labels: dict[int, dict[str, Any]]
+    test_names: dict[int, str]
+    analyses: dict[str, Any]
+
+
+def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Replay a rule-based verdict policy over an audited job sample.")
     parser.add_argument("--dataset", default=str(DEFAULT_DATASET), help="Audited dataset holding the labels")
     parser.add_argument("--sample", default=str(DEFAULT_SAMPLE), help="Sample file listing the job ids")
@@ -336,39 +489,81 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--markdown", help="Write the report to this file instead of only printing it")
     parser.add_argument("--spot-check", help="Write the disputed-class spot check to this file")
     parser.add_argument("--spot-check-size", type=int, default=20, help="Rows in the spot check")
-    args = parser.parse_args(argv)
+    parser.add_argument("--interview", action="store_true", help="Print the spot check questions and stop")
+    parser.add_argument("--answer", help='Record the answers: "yes", or the rows that differ, e.g. "1b 3c"')
+    parser.add_argument("--answers", default=str(DEFAULT_ANSWERS), help="Path of the recorded answers")
+    parser.add_argument("--ticket-cache", default=str(DEFAULT_TICKET_CACHE), help="Cache of the audited tickets")
+    return parser
 
-    cache = pathlib.Path(args.cache).expanduser()
+
+def _inputs(args: argparse.Namespace) -> Inputs | None:
+    """Return the scored rows, the test names and the cached analyses; None when an offline run lacks one."""
     labels = load_labels(pathlib.Path(args.dataset))
     sample = read_jobs(pathlib.Path(args.sample))
     job_ids = [int(entry["job_id"]) for entry in sample]
-    test_names = {int(entry["job_id"]): entry.get("test_name", "") for entry in sample}
+    analyses = load_cache(pathlib.Path(args.cache).expanduser())
+    missing = [job_id for job_id in job_ids if str(job_id) not in analyses]
+    if args.offline and missing:
+        logger.error(
+            "%d job(s) have no cached analysis, e.g. %d: run without --offline first", len(missing), missing[0]
+        )
+        return None
+    if not args.offline:
+        fetch_missing(job_ids, analyses, pathlib.Path(args.cache).expanduser(), args.host)
+    return Inputs(
+        rows=build_rows(job_ids, analyses, labels),
+        labels=labels,
+        test_names={int(entry["job_id"]): entry.get("test_name", "") for entry in sample},
+        analyses=analyses,
+    )
 
-    analyses = load_cache(cache)
-    if args.offline:
-        missing = [job_id for job_id in job_ids if str(job_id) not in analyses]
-        if missing:
-            logger.error(
-                "%d job(s) have no cached analysis, e.g. %d: run without --offline first", len(missing), missing[0]
-            )
-            return 1
-    else:
-        fetch_missing(job_ids, analyses, cache, args.host)
 
-    rows = build_rows(job_ids, analyses, labels)
-    control_rows = apply_labels(read_jobs(pathlib.Path(args.control)), labels) if args.control else None
-    report = format_replay_report(rows, control_rows)
+def _spot_check(args: argparse.Namespace, questions: Sequence[Question], answers_path: pathlib.Path) -> None:
+    """Record the answers and rewrite the spot check from them."""
+    if args.answer:
+        write_report(answers_path, parse_answers(args.answer, questions))
+        logger.info("Wrote %s", answers_path)
+    if args.spot_check:
+        path = pathlib.Path(args.spot_check)
+        path.write_text(format_spot_check(questions, load_answers(answers_path)), encoding="utf-8")
+        logger.info("Wrote %s", path)
+
+
+def _spot_check_flow(args: argparse.Namespace, inputs: Inputs, control_rows: list[dict[str, Any]] | None) -> int | None:
+    """Answer the interview questions and write their files; None when the run continues to the report."""
+    if not (args.answer or args.spot_check or args.interview):
+        return None
+    control = {int(row["job_id"]): row.get("verdict") for row in control_rows or []}
+    disputed = disputed_rows(inputs.rows, control, args.spot_check_size)
+    summaries = ticket_summaries({row["reference"] for row in disputed}, pathlib.Path(args.ticket_cache))
+    questions = questions_for(disputed, inputs.analyses, inputs.test_names, summaries)
+    answers_path = pathlib.Path(args.answers).expanduser()
+    try:
+        _spot_check(args, questions, answers_path)
+    except ValueError:
+        logger.exception("Invalid answer %r", args.answer)
+        return 1
+    if args.interview:
+        print(format_questions(questions))  # ruff: ignore[print]
+        return 0
+    return None
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = _parser().parse_args(argv)
+    inputs = _inputs(args)
+    if inputs is None:
+        return 1
+
+    control_rows = apply_labels(read_jobs(pathlib.Path(args.control)), inputs.labels) if args.control else None
+    stop = _spot_check_flow(args, inputs, control_rows)
+    if stop is not None:
+        return stop
+
+    report = format_replay_report(inputs.rows, control_rows)
     if args.markdown:
         pathlib.Path(args.markdown).write_text(report + "\n", encoding="utf-8")
     print(report)  # ruff: ignore[print]
-
-    if args.spot_check:
-        control = {int(row["job_id"]): row.get("verdict") for row in control_rows or []}
-        path = pathlib.Path(args.spot_check)
-        path.write_text(
-            format_spot_check(disputed_rows(rows, control, args.spot_check_size), test_names), encoding="utf-8"
-        )
-        logger.info("Wrote %s", path)
     return 0
 
 
