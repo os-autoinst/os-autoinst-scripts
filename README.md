@@ -340,6 +340,55 @@ $ sudo systemctl --machine=osc@.host --user start os-autoinst-scripts-update-cer
 $ sudo journalctl _UID="$(id -u osc)" _SYSTEMD_USER_UNIT=os-autoinst-scripts-update-cert-from-obs@factory-staging.service
 ```
 
+## s390x qemu zombie reaper
+
+`s390x-qemu-zombie-reaper.py` checks the s390x hypervisors for qemu processes stuck in zombie (`Z`)
+or uninterruptible (`D`) state and for a libvirt that does not answer `virsh list`. A zombie only
+counts when a second check 10 seconds later reports the same PIDs.
+
+On a confirmed finding the reaper reboots the hypervisor, by kernel crash dump (sysrq) by default and
+with `--reboot-method reboot` as a plain reboot. It then waits for the host to return over SSH and,
+when HMC settings are configured, force-resets and loads the LPAR over the HMC REST API if it does
+not. A host that is unreachable over SSH is not sent a reboot command: it is polled until the
+deadline counted from its last recorded reboot and, if it stays away, reset over the HMC.
+
+Before rebooting, the reaper collects the jobs listed on the workers whose `WORKER_CLASS` names the
+hypervisor. Once the host is back and a stability delay has passed it restarts those that ended in a
+failure result, i.e. state `done` with result `failed`, `incomplete`, `parallel_failed` or
+`timeout_exceeded` and without a clone. Everything else is left alone, in particular a job that is
+still `running`. openQA's REST API does not reveal a developer session debugging a job, so the reaper
+cannot tell such a job apart from one that is simply running; it leaves both alone.
+
+Every restart request carries a comment that openQA stores on the restarted job:
+
+```
+s390x zombie reaper: hypervisor s390zl12.oqa.prg2.suse.org was rebooted (sysrq, 2026-11-20T09:25:31Z) after detecting: !!! CRITICAL: Found persistent zombie processes on s390zl12.oqa.prg2.suse.org: 12345. This job had ended with result failed and was restarted automatically.
+```
+
+The comment names the configured reboot method, which stays `sysrq` even when the HMC reset the LPAR.
+It carries no bug reference so the clone is judged by auto-review like any other job instead of being
+pre-labelled. Next to the comment, the reaper prints one line per failed restart plus a
+`Restarted <n> job(s), skipped <m>, failed <k>.` summary, so a restart that errored or timed out is
+visible in the reaper log instead of passing silently.
+
+The user in the audit trail and the author of the comment is the API user behind the `openqa-cli`
+credentials, not a person deciding to restart. Point `OPENQA_CONFIG` at a directory whose
+`client.conf` holds the reaper's own API key, exported through the reaper's `.env`, so that the
+restarts, comments and aborts name the tool.
+
+Where to look for what the reaper did:
+
+* `openqa-cli api --osd -X GET "jobs?result=user_restarted"` lists restarted jobs
+* `openqa-cli api --osd -X GET jobs/<id>/comments` shows the reaper's explanation on the job
+* the audit log of the reaper's user records each restart request
+
+A restarted job loses its `autoinst-log.txt`, so the comment is the only record left on the job.
+Restarting one job of a parallel cluster still aborts its parallel siblings; after a hypervisor reboot
+those guests are gone anyway.
+
+A dry run (`--dry-run`) performs the read-only API lookups and prints the comment it would post, but
+sends neither `restart` nor `comment`.
+
 ## Contribute
 
 This project lives in https://github.com/os-autoinst/os-autoinst-scripts

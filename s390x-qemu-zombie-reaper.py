@@ -25,6 +25,7 @@ import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated
@@ -237,12 +238,12 @@ def get_job_info(job_id: int, *, verbose: bool = False) -> dict[str, Any] | None
         return None
 
 
-def should_restart_job(job_id: int, *, verbose: bool = False) -> bool:
-    """Check whether a job has failed and needs to be restarted."""
+def should_restart_job(job_id: int, *, verbose: bool = False) -> str | None:
+    """Return the job's result if it failed and needs a restart, None if it must be left alone."""
     job = get_job_info(job_id, verbose=verbose)
     if not job:
         print(f"Could not retrieve info for job {job_id}. Skipping restart.")
-        return False
+        return None
 
     state = job.get("state")
     result = job.get("result")
@@ -250,17 +251,17 @@ def should_restart_job(job_id: int, *, verbose: bool = False) -> bool:
 
     if clone_id:
         print(f"Job {job_id} already cloned as job {clone_id}. Skipping restart.")
-        return False
+        return None
 
     if state != "done":
         print(f"Job {job_id} is in state '{state}' (not done). Skipping restart.")
-        return False
+        return None
 
     if result not in FAILED_JOB_RESULTS:
         print(f"Job {job_id} completed with result '{result}'. Skipping restart.")
-        return False
+        return None
 
-    return True
+    return result
 
 
 def wait_for_host(host: str, config: ReaperConfig, *, deadline: float | None = None) -> bool:
@@ -516,17 +517,56 @@ def recover_for_jobs(host: str, jobs: list[int], config: ReaperConfig, *, host_d
     return True
 
 
-def restart_failed_jobs(jobs: list[int], config: ReaperConfig) -> None:
-    """Restart jobs that have failed."""
+def restart_error(output: str) -> str | None:
+    """Return None if openQA accepted a restart request, else the error it reported."""
+    if not output:
+        return "no response from openqa-cli"
+    decoded: object = None
+    with contextlib.suppress(json.JSONDecodeError):
+        decoded = json.loads(output)
+    if not isinstance(decoded, dict):
+        return f"unexpected response: {output[:80]}"
+    errors = decoded.get("errors")
+    return " ".join(map(str, errors)) if errors else None
+
+
+def restart_comment(host: str, critical_msg: str, result: str, config: ReaperConfig) -> str:
+    """Comment explaining to the affected developer why the reaper restarted the job."""
+    timestamp = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return (
+        f"s390x zombie reaper: hypervisor {host} was rebooted ({config.reboot_method}, {timestamp}) after detecting: "
+        f"{critical_msg[:200]}. This job had ended with result {result} and was restarted automatically."
+    )
+
+
+def restart_failed_jobs(jobs: list[int], config: ReaperConfig, *, host: str, critical_msg: str) -> None:
+    """Restart jobs that have failed, commenting on each why it happened, and report what happened to them."""
+    restarted = skipped = failed = 0
     for job_id in jobs:
-        if not should_restart_job(job_id, verbose=config.verbose):
+        result = should_restart_job(job_id, verbose=config.verbose)
+        if not result:
+            skipped += 1
             continue
-        retrigger_cmd = f"openqa-cli api --osd -X POST jobs/{job_id}/restart"
+        retrigger_cmd = shlex.join([
+            "openqa-cli",
+            "api",
+            "--osd",
+            "-X",
+            "POST",
+            f"jobs/{job_id}/restart",
+            f"comment={restart_comment(host, critical_msg, result, config)}",
+        ])
         if config.dry_run:
             print(f"[DRY-RUN] Would execute: {retrigger_cmd}")
+            continue
+        print(f"Retriggering job {job_id}...")
+        error = restart_error(run_cmd(retrigger_cmd, verbose=config.verbose, timeout=config.cmd_timeout))
+        if error:
+            failed += 1
+            print(f"Could not restart job {job_id}: {error}")
         else:
-            print(f"Retriggering job {job_id}...")
-            run_cmd(retrigger_cmd, verbose=config.verbose, timeout=config.cmd_timeout)
+            restarted += 1
+    print(f"Restarted {restarted} job(s), skipped {skipped}, failed {failed}.")
 
 
 def trigger_actions(
@@ -534,6 +574,7 @@ def trigger_actions(
     jobs: list[int],
     config: ReaperConfig,
     *,
+    critical_msg: str,
     host_down: bool = False,
 ) -> None:
     """Reboot the host unless it is already down, recover it if needed and re-trigger affected jobs."""
@@ -545,7 +586,7 @@ def trigger_actions(
     if (jobs or host_down) and not recover_for_jobs(host, jobs, config, host_down=host_down):
         return
 
-    restart_failed_jobs(jobs, config)
+    restart_failed_jobs(jobs, config, host=host, critical_msg=critical_msg)
 
 
 def check_libvirt_health(host: str, config: ReaperConfig) -> bool:
@@ -648,7 +689,7 @@ def handle_host(
             if jobs
             else f"No active jobs found using {host}."
         )
-        trigger_actions(host, jobs, config, host_down=host_down)
+        trigger_actions(host, jobs, config, critical_msg=critical_msg, host_down=host_down)
     elif config.verbose:
         print(f"Host {host} is clean and libvirt is healthy.")
 
