@@ -1005,3 +1005,83 @@ def test_trigger_actions_skips_non_failed_job(
         verbose=False,
         timeout=25,
     )
+
+
+@pytest.mark.parametrize(
+    ("overrides", "expected"),
+    [
+        ({}, True),
+        ({"hmc_fallback": False}, False),
+        ({"hmc_host": None}, False),
+        ({"hmc_user": None, "hmc_password": None}, False),
+        ({"hmc_lpars": {}}, False),
+    ],
+    ids=["configured", "fallback_disabled", "no_hmc_host", "no_credentials", "no_lpar_mapping"],
+)
+def test_hmc_recovery_available(overrides: dict[str, object], expected: bool) -> None:
+    assert reaper.hmc_recovery_available(HOST, hmc_config(**overrides)) is expected
+
+
+def test_check_host_unreachable_with_hmc_recovery_is_not_critical(mocker: MockerFixture) -> None:
+    mocker.patch("reaper.find_critical", side_effect=reaper.HostUnreachableError(HOST))
+    mocker.patch("reaper.wait_for_host", return_value=False)
+    message, host_down = reaper.check_host(HOST, hmc_config())
+    assert message == f"INFO: {HOST} is unreachable over SSH, automated HMC recovery is available."
+    assert host_down is True
+
+
+def test_check_host_unreachable_without_hmc_recovery_is_critical(mocker: MockerFixture) -> None:
+    mocker.patch("reaper.find_critical", side_effect=reaper.HostUnreachableError(HOST))
+    mocker.patch("reaper.wait_for_host", return_value=False)
+    message, host_down = reaper.check_host(HOST, reaper.ReaperConfig(hmc_fallback=False))
+    assert message == f"!!! CRITICAL: {HOST} is unreachable over SSH"
+    assert host_down is True
+
+
+def test_handle_host_unreachable_with_hmc_recovery_logs_info_and_recovers(
+    mocker: MockerFixture, capsys: pytest.CaptureFixture[str]
+) -> None:
+    mocker.patch("reaper.find_critical", side_effect=reaper.HostUnreachableError(HOST))
+    mocker.patch("reaper.get_running_jobs", return_value=[])
+    mock_wait = mocker.patch("reaper.wait_for_host", side_effect=[False, True])
+    mock_hmc = mocker.patch("reaper.hmc_force_reboot", return_value=True)
+    reaper.handle_host(HOST, hmc_config())
+    captured = capsys.readouterr().out
+    assert "CRITICAL" not in captured
+    assert f"INFO: {HOST} is unreachable over SSH, automated HMC recovery is available." in captured
+    mock_hmc.assert_called_once_with(HOST, mocker.ANY)
+    assert mock_wait.call_count == 2
+
+
+def test_handle_host_unreachable_with_hmc_recovery_failure_logs_critical(
+    mocker: MockerFixture, capsys: pytest.CaptureFixture[str]
+) -> None:
+    mocker.patch("reaper.find_critical", side_effect=reaper.HostUnreachableError(HOST))
+    mocker.patch("reaper.get_running_jobs", return_value=[])
+    mocker.patch("reaper.wait_for_host", return_value=False)
+    mocker.patch("reaper.hmc_force_reboot", return_value=False)
+    reaper.handle_host(HOST, hmc_config())
+    captured = capsys.readouterr().out
+    assert f"INFO: {HOST} is unreachable over SSH, automated HMC recovery is available." in captured
+    assert f"!!! CRITICAL: {HOST} could not be recovered" in captured
+    assert f"!!! CRITICAL: {HOST} is unreachable over SSH" not in captured
+
+
+def test_handle_host_unreachable_with_hmc_disabled_logs_critical(
+    mocker: MockerFixture, capsys: pytest.CaptureFixture[str]
+) -> None:
+    mocker.patch("reaper.find_critical", side_effect=reaper.HostUnreachableError(HOST))
+    mocker.patch("reaper.get_running_jobs", return_value=[])
+    mocker.patch("reaper.wait_for_host", return_value=False)
+    reaper.handle_host(HOST, reaper.ReaperConfig(hmc_fallback=False))
+    captured = capsys.readouterr().out
+    assert f"!!! CRITICAL: {HOST} is unreachable over SSH" in captured
+    assert f"!!! CRITICAL: {HOST} could not be recovered" in captured
+
+
+def test_trigger_actions_recovery_failure_logs_critical(
+    mocker: MockerFixture, capsys: pytest.CaptureFixture[str]
+) -> None:
+    mocker.patch("reaper.wait_for_host", return_value=False)
+    reaper.trigger_actions(HOST, [], reaper.ReaperConfig(dry_run=False, hmc_fallback=False), host_down=True)
+    assert f"!!! CRITICAL: {HOST} could not be recovered" in capsys.readouterr().out
