@@ -425,6 +425,13 @@ def isolated_home(monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path) -> pa
     return tmp_path
 
 
+@pytest.fixture(autouse=True)
+def isolated_script_dir(monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.TempPathFactory) -> pathlib.Path:
+    script_dir = tmp_path_factory.mktemp("script")
+    monkeypatch.setattr(reaper, "__file__", str(script_dir / "s390x-qemu-zombie-reaper.py"))
+    return script_dir
+
+
 def write_netrc(home: pathlib.Path, content: str, mode: int = 0o600) -> None:
     netrc_file = home / ".netrc"
     netrc_file.write_text(content)
@@ -490,7 +497,10 @@ def test_hmc_force_reboot_without_credentials_skips_session(
     mock_session = mocker.patch("reaper.HmcSession")
     assert reaper.hmc_force_reboot(HOST, hmc_config(hmc_user=None, hmc_password=None)) is False
     mock_session.assert_not_called()
-    assert "HMC fallback unavailable" in capsys.readouterr().out
+    output = capsys.readouterr().out
+    assert f"HMC fallback unavailable for {HOST}" in output
+    assert f"no credentials for HMC host {HMC_HOST}" in output
+    assert "~/.netrc" in output
 
 
 def test_hmc_force_reboot_without_hmc_host_skips_session(
@@ -499,14 +509,20 @@ def test_hmc_force_reboot_without_hmc_host_skips_session(
     mock_session = mocker.patch("reaper.HmcSession")
     assert reaper.hmc_force_reboot(HOST, hmc_config(hmc_host=None)) is False
     mock_session.assert_not_called()
-    assert "HMC fallback unavailable" in capsys.readouterr().out
+    output = capsys.readouterr().out
+    assert f"HMC fallback unavailable for {HOST}" in output
+    assert "no HMC host configured" in output
+    assert "HMC_HOST" in output
 
 
 def test_hmc_force_reboot_without_lpar_mapping(mocker: MockerFixture, capsys: pytest.CaptureFixture[str]) -> None:
     mock_session = mocker.patch("reaper.HmcSession")
     assert reaper.hmc_force_reboot("s390zl99.oqa.prg2.suse.org", hmc_config()) is False
     mock_session.assert_not_called()
-    assert "HMC fallback unavailable" in capsys.readouterr().out
+    output = capsys.readouterr().out
+    assert "HMC fallback unavailable for s390zl99.oqa.prg2.suse.org" in output
+    assert f"no LPAR mapping for HMC host {HMC_HOST}" in output
+    assert "--hmc-lpar s390zl99.oqa.prg2.suse.org=LPAR_ID" in output
 
 
 def test_hmc_force_reboot_resets_then_loads_last_used_address(
@@ -802,7 +818,36 @@ def test_load_env_file_keeps_existing_environment(environ: dict[str, str], tmp_p
 
 def test_load_env_file_missing_default_is_optional(monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path) -> None:
     monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(reaper, "__file__", str(tmp_path / "bin" / "s390x-qemu-zombie-reaper.py"))
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
     assert reaper.load_env_file(None) is None
+
+
+def test_load_env_file_falls_back_to_script_directory(
+    environ: dict[str, str], monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
+) -> None:
+    script_dir = tmp_path / "bin"
+    script_dir.mkdir()
+    (script_dir / ".env").write_text("HMC_HOST=script.example.com\n")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(reaper, "__file__", str(script_dir / "s390x-qemu-zombie-reaper.py"))
+    assert reaper.load_env_file(None) == script_dir / ".env"
+    assert environ["HMC_HOST"] == "script.example.com"
+
+
+def test_load_env_file_prefers_current_directory_over_script_directory(
+    environ: dict[str, str], monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
+) -> None:
+    script_dir = tmp_path / "bin"
+    script_dir.mkdir()
+    (script_dir / ".env").write_text("HMC_HOST=script.example.com\n")
+    (tmp_path / ".env").write_text("HMC_HOST=current.example.com\n")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(reaper, "__file__", str(script_dir / "s390x-qemu-zombie-reaper.py"))
+    loaded = reaper.load_env_file(None)
+    assert loaded is not None
+    assert loaded.resolve() == (tmp_path / ".env").resolve()
+    assert environ["HMC_HOST"] == "current.example.com"
 
 
 def test_parse_hmc_lpars() -> None:

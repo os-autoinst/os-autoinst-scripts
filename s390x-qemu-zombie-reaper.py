@@ -440,14 +440,29 @@ def hmc_credentials(config: ReaperConfig) -> tuple[str, str] | None:
     return (entry[0], entry[2]) if entry and entry[0] and entry[2] else None
 
 
+def report_hmc_unavailable(host: str, reason: str) -> None:
+    print(f"HMC fallback unavailable for {host}: {reason}")
+
+
 def hmc_force_reboot(host: str, config: ReaperConfig) -> bool:
     """Force a reset and load of the host's LPAR via the HMC, using its last-used load address."""
+    if config.hmc_host is None:
+        report_hmc_unavailable(host, "no HMC host configured. Set HMC_HOST in the .env file or pass --hmc-host.")
+        return False
     credentials = hmc_credentials(config)
+    if credentials is None:
+        report_hmc_unavailable(
+            host,
+            f"no credentials for HMC host {config.hmc_host}. "
+            "Provide --hmc-user/--hmc-password, HMC_USER/HMC_PASSWORD in .env, or a ~/.netrc entry for that host.",
+        )
+        return False
     lpar_id = config.hmc_lpars.get(host)
-    if credentials is None or config.hmc_host is None or lpar_id is None:
-        print(
-            f"HMC fallback unavailable for {host}: provide the HMC host, credentials (--hmc-user/--hmc-password "
-            f"or a ~/.netrc entry for the HMC host) and map its LPAR (--hmc-lpar {host}=LPAR_ID)."
+    if lpar_id is None:
+        report_hmc_unavailable(
+            host,
+            f"no LPAR mapping for HMC host {config.hmc_host}. "
+            f"Map it with --hmc-lpar {host}=LPAR_ID or HMC_LPARS in .env.",
         )
         return False
 
@@ -666,21 +681,26 @@ def reap_all_hosts(config: ReaperConfig, concurrency: int = len(HYPERVISORS)) ->
             future.result()
 
 
+def default_env_files() -> tuple[Path, ...]:
+    """Return candidate default .env locations: current directory, then script directory."""
+    return (DEFAULT_ENV_FILE, Path(__file__).parent / DEFAULT_ENV_FILE)
+
+
 def load_env_file(path: Path | None) -> Path | None:
     """Set variables from a .env file in os.environ, keeping already set ones. The default .env is optional."""
-    env_file = path or DEFAULT_ENV_FILE
-    if not env_file.is_file():
-        if path is not None:
-            message = f"file not found: {path}"
-            raise typer.BadParameter(message, param_hint="--env-file")
-        return path
+    if path is not None and not path.is_file():
+        message = f"file not found: {path}"
+        raise typer.BadParameter(message, param_hint="--env-file")
+    env_file = path or next(filter(Path.is_file, default_env_files()), None)
+    if env_file is None:
+        return None
     for raw_line in env_file.read_text(encoding="utf-8").splitlines():
         line = raw_line.strip().removeprefix("export ")
         key, sep, value = line.partition("=")
         if not sep or not key.strip() or key.startswith("#"):
             continue
         os.environ.setdefault(key.strip(), value.strip().strip("'\""))
-    return path
+    return env_file
 
 
 def parse_hmc_lpars(entries: list[str]) -> dict[str, str]:
@@ -704,7 +724,8 @@ def reap(  # ruff: ignore[too-many-arguments]
             "--env-file",
             callback=load_env_file,
             is_eager=True,
-            help="Read settings from this .env file (default: ./.env if present). "
+            help="Read settings from this .env file (default: ./.env in the current directory, "
+            "then ./.env next to the script, whichever exists first). "
             "Environment variables and CLI options take precedence over it.",
         ),
     ] = None,
