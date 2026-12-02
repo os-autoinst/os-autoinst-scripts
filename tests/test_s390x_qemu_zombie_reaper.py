@@ -6,10 +6,12 @@ from __future__ import annotations
 
 import importlib.machinery
 import importlib.util
+import json
 import os
 import pathlib
 import subprocess
 import sys
+from datetime import timedelta
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -366,6 +368,10 @@ def test_reap_all_hosts_exception_propagates(mocker: MockerFixture) -> None:
 
 HOST = "s390zl13.oqa.prg2.suse.org"
 HMC_HOST = "hmc.example.com"
+ONE_HOUR = timedelta(hours=1).total_seconds()
+TWO_HOURS = timedelta(hours=2).total_seconds()
+TEN_MINUTES = timedelta(minutes=10).total_seconds()
+THIRTY_MINUTES = timedelta(minutes=30).total_seconds()
 HMC_NETRC_ENTRY = f"machine {HMC_HOST} login netrc-user password netrc-secret"
 LPAR_ID = "lpar-id-13"
 LPAR_PATH = f"/logical-partitions/{LPAR_ID}"
@@ -417,6 +423,49 @@ def test_recover_host_hmc_failure_is_not_recovered(mocker: MockerFixture) -> Non
     mocker.patch("reaper.hmc_force_reboot", return_value=False)
     assert reaper.recover_host(HOST, reaper.ReaperConfig()) is False
     mock_wait.assert_called_once()
+
+
+def test_recover_host_records_reboot_after_successful_hmc(mocker: MockerFixture, tmp_path: pathlib.Path) -> None:
+    mocker.patch("time.time", return_value=500.0)
+    mocker.patch("reaper.wait_for_host", return_value=False)
+    mocker.patch("reaper.hmc_force_reboot", return_value=True)
+    state_file = tmp_path / "state.json"
+    config = reaper.ReaperConfig(state_file=state_file)
+    assert reaper.recover_host(HOST, config) is False
+    assert reaper.read_reboot_state(config) == {HOST: 500.0}
+
+
+def test_recover_host_does_not_record_reboot_when_hmc_fails(mocker: MockerFixture, tmp_path: pathlib.Path) -> None:
+    mocker.patch("time.time", return_value=500.0)
+    mocker.patch("reaper.wait_for_host", return_value=False)
+    mocker.patch("reaper.hmc_force_reboot", return_value=False)
+    state_file = tmp_path / "state.json"
+    config = reaper.ReaperConfig(state_file=state_file)
+    assert reaper.recover_host(HOST, config) is False
+    assert reaper.read_reboot_state(config) == {}
+
+
+def test_recover_for_jobs_host_down_waits_for_ssh_before_hmc(mocker: MockerFixture) -> None:
+    manager = mocker.Mock()
+    mock_wait = mocker.patch("reaper.wait_for_host", side_effect=[False, True])
+    mock_hmc = mocker.patch("reaper.hmc_force_reboot", return_value=True)
+    manager.attach_mock(mock_wait, "wait")
+    manager.attach_mock(mock_hmc, "hmc")
+    config = reaper.ReaperConfig(dry_run=False)
+    assert reaper.recover_for_jobs(HOST, [], config, host_down=True) is True
+    assert manager.mock_calls == [
+        mocker.call.wait(HOST, config, deadline=mocker.ANY),
+        mocker.call.hmc(HOST, config),
+        mocker.call.wait(HOST, config, deadline=mocker.ANY),
+    ]
+
+
+def test_recover_for_jobs_host_down_skips_hmc_when_ssh_returns(mocker: MockerFixture) -> None:
+    mock_wait = mocker.patch("reaper.wait_for_host", return_value=True)
+    mock_hmc = mocker.patch("reaper.hmc_force_reboot")
+    assert reaper.recover_for_jobs(HOST, [], reaper.ReaperConfig(dry_run=False), host_down=True) is True
+    mock_wait.assert_called_once()
+    mock_hmc.assert_not_called()
 
 
 @pytest.fixture(autouse=True)
@@ -676,7 +725,7 @@ def test_handle_host_unreachable_past_deadline_recovers_via_hmc_without_ssh_rebo
     mocker.patch("reaper.run_ssh", side_effect=reaper.HostUnreachableError(HOST))
     mocker.patch("time.sleep")
     mocker.patch("reaper.should_restart_job", return_value=True)
-    mock_wait = mocker.patch("reaper.wait_for_host", side_effect=[False, True])
+    mock_wait = mocker.patch("reaper.wait_for_host", side_effect=[False, False, True])
     mock_hmc = mocker.patch("reaper.hmc_force_reboot", return_value=True)
     mock_run_cmd = mocker.patch(
         "reaper.run_cmd",
@@ -691,7 +740,7 @@ def test_handle_host_unreachable_past_deadline_recovers_via_hmc_without_ssh_rebo
     assert f"Host {HOST} is down, skipping reboot command." in captured
     assert "sysrq" not in captured
     mock_hmc.assert_called_once_with(HOST, mocker.ANY)
-    assert mock_wait.call_count == 2
+    assert mock_wait.call_count == 3
     assert mock_run_cmd.call_args_list[-1] == mocker.call(
         "openqa-cli api --osd -X POST jobs/123/restart", verbose=False, timeout=60
     )
@@ -699,12 +748,12 @@ def test_handle_host_unreachable_past_deadline_recovers_via_hmc_without_ssh_rebo
 
 def test_trigger_actions_host_down_without_jobs_still_recovers_via_hmc(mocker: MockerFixture) -> None:
     mock_run_cmd = mocker.patch("reaper.run_cmd")
-    mock_wait = mocker.patch("reaper.wait_for_host", return_value=True)
+    mock_wait = mocker.patch("reaper.wait_for_host", side_effect=[False, True])
     mock_hmc = mocker.patch("reaper.hmc_force_reboot", return_value=True)
     reaper.trigger_actions(HOST, [], reaper.ReaperConfig(dry_run=False), host_down=True)
     mock_run_cmd.assert_not_called()
     mock_hmc.assert_called_once_with(HOST, mocker.ANY)
-    mock_wait.assert_called_once()
+    assert mock_wait.call_count == 2
 
 
 def test_trigger_actions_records_reboot_in_state_file(mocker: MockerFixture, tmp_path: pathlib.Path) -> None:
@@ -748,23 +797,73 @@ def test_record_reboot_write_failure_is_reported(tmp_path: pathlib.Path, capsys:
     ],
     ids=["missing", "corrupt", "not_a_mapping", "valid"],
 )
-def test_read_reboot_state(tmp_path: pathlib.Path, content: str | None, expected: dict[str, object]) -> None:
+def test_read_reboot_state(
+    mocker: MockerFixture, tmp_path: pathlib.Path, content: str | None, expected: dict[str, float]
+) -> None:
+    mocker.patch("time.time", return_value=1000.0)
     state_file = tmp_path / "state.json"
     if content is not None:
         state_file.write_text(content)
     assert reaper.read_reboot_state(reaper.ReaperConfig(state_file=state_file)) == expected
 
 
-def test_reboot_deadline_counts_from_recorded_reboot(tmp_path: pathlib.Path) -> None:
+def test_read_reboot_state_prunes_stale_and_malformed_entries(mocker: MockerFixture, tmp_path: pathlib.Path) -> None:
+    now = 1_000_000.0
+    mocker.patch("time.time", return_value=now)
+    state_file = tmp_path / "state.json"
+    state_file.write_text(
+        json.dumps({
+            HOST: now - TWO_HOURS,
+            "s390zl12.oqa.prg2.suse.org": now - 25 * ONE_HOUR,
+            "s390zl14.oqa.prg2.suse.org": "not-a-timestamp",
+            "s390zl15.oqa.prg2.suse.org": None,
+            "s390zl16.oqa.prg2.suse.org": True,
+            "s390zl17.oqa.prg2.suse.org": 10**400,
+            "s390zl18.oqa.prg2.suse.org": float("inf"),
+            "s390zl19.oqa.prg2.suse.org": float("nan"),
+            "s390zl20.oqa.prg2.suse.org": [],
+        })
+    )
+    assert reaper.read_reboot_state(reaper.ReaperConfig(state_file=state_file)) == {HOST: now - TWO_HOURS}
+
+
+def test_read_reboot_state_keeps_entries_within_extended_wait_window(
+    mocker: MockerFixture, tmp_path: pathlib.Path
+) -> None:
+    now = 1_000_000.0
+    mocker.patch("time.time", return_value=now)
+    state_file = tmp_path / "state.json"
+    state_file.write_text(json.dumps({HOST: now - 30 * ONE_HOUR}))
+    config = reaper.ReaperConfig(max_wait_minutes=35 * 60, state_file=state_file)
+    assert reaper.read_reboot_state(config) == {HOST: now - 30 * ONE_HOUR}
+
+
+def test_reboot_deadline_counts_from_recorded_reboot(mocker: MockerFixture, tmp_path: pathlib.Path) -> None:
+    mocker.patch("time.time", return_value=1060.0)
     state_file = tmp_path / "state.json"
     state_file.write_text(f'{{"{HOST}": 1000.0}}')
     config = reaper.ReaperConfig(max_wait_minutes=30, state_file=state_file)
-    assert reaper.reboot_deadline(HOST, config) == pytest.approx(1000.0 + 30 * 60)
+    assert reaper.reboot_deadline(HOST, config) == pytest.approx(1000.0 + THIRTY_MINUTES)
+
+
+@pytest.mark.parametrize("last_reboot_offset", [-TWO_HOURS, TEN_MINUTES], ids=["two_hours_old", "in_the_future"])
+def test_reboot_deadline_ignores_stale_or_future_reboot(
+    mocker: MockerFixture, tmp_path: pathlib.Path, last_reboot_offset: float
+) -> None:
+    now = 10000.0
+    mocker.patch("time.time", return_value=now)
+    state_file = tmp_path / "state.json"
+    state_file.write_text(json.dumps({HOST: now + last_reboot_offset}))
+    config = reaper.ReaperConfig(max_wait_minutes=30, state_file=state_file)
+    deadline = reaper.reboot_deadline(HOST, config)
+    assert deadline == pytest.approx(now + THIRTY_MINUTES)
 
 
 def test_reboot_deadline_without_state_counts_from_now(mocker: MockerFixture) -> None:
     mocker.patch("time.time", return_value=500.0)
-    assert reaper.reboot_deadline(HOST, reaper.ReaperConfig(max_wait_minutes=30)) == pytest.approx(500.0 + 30 * 60)
+    assert reaper.reboot_deadline(HOST, reaper.ReaperConfig(max_wait_minutes=30)) == pytest.approx(
+        500.0 + THIRTY_MINUTES
+    )
 
 
 def test_reap_no_state_disables_state_file(mocker: MockerFixture) -> None:
@@ -785,7 +884,7 @@ def test_recover_host_uses_boot_wait_budget_independent_of_max_wait(mocker: Mock
     mocker.patch("reaper.hmc_force_reboot", return_value=True)
     config = reaper.ReaperConfig(max_wait_minutes=0, boot_wait_minutes=30)
     assert reaper.recover_host(HOST, config) is True
-    assert [call.kwargs["deadline"] for call in mock_wait.call_args_list] == [pytest.approx(100.0 + 30 * 60)] * 2
+    assert [call.kwargs["deadline"] for call in mock_wait.call_args_list] == [pytest.approx(100.0 + THIRTY_MINUTES)] * 2
 
 
 @pytest.mark.parametrize(
