@@ -766,6 +766,100 @@ def test_reboot_deadline_without_state_counts_from_now(mocker: MockerFixture) ->
     assert reaper.reboot_deadline(HOST, reaper.ReaperConfig(max_wait_minutes=30)) == pytest.approx(500.0 + 30 * 60)
 
 
+def test_trigger_actions_persists_pending_jobs_when_recovery_fails(
+    mocker: MockerFixture, tmp_path: pathlib.Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    mocker.patch("reaper.run_cmd")
+    mocker.patch("reaper.wait_for_host", return_value=False)
+    mocker.patch("reaper.hmc_force_reboot", return_value=False)
+    mocker.patch("time.time", return_value=1000.0)
+    state_file = tmp_path / "state.json"
+    config = reaper.ReaperConfig(dry_run=False, hmc_fallback=True, state_file=state_file)
+    assert reaper.trigger_actions(HOST, [123, 456], config, host_down=True) is False
+    assert reaper.read_host_states(config)[HOST].pending_jobs == [
+        reaper.PendingJob(123, 1000.0),
+        reaper.PendingJob(456, 1000.0),
+    ]
+    assert "Saving 2 job(s) to retrigger for s390zl13.oqa.prg2.suse.org on a later run: 123, 456" in (
+        capsys.readouterr().out
+    )
+
+
+def test_handle_host_retriggers_pending_jobs_left_by_an_earlier_run(
+    mocker: MockerFixture, tmp_path: pathlib.Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    state_file = tmp_path / "state.json"
+    state_file.write_text(
+        f'{{"{HOST}": {{"last_reboot": 900.0, "pending_jobs": [{{"job_id": 123, "since": 950.0}}]}}}}'
+    )
+    mocker.patch("reaper.run_ssh", return_value="")
+    mocker.patch("reaper.check_libvirt_health", return_value=True)
+    mocker.patch("reaper.should_restart_job", return_value=True)
+    mock_run_cmd = mocker.patch("reaper.run_cmd")
+    mocker.patch("time.time", return_value=1000.0)
+    config = reaper.ReaperConfig(dry_run=False, state_file=state_file)
+    reaper.handle_host(HOST, config)
+    mock_run_cmd.assert_called_once_with("openqa-cli api --osd -X POST jobs/123/restart", verbose=False, timeout=60)
+    assert f"Checking job(s) left pending for {HOST} by earlier runs: 123" in capsys.readouterr().out
+    assert reaper.read_host_states(config)[HOST].pending_jobs == []
+
+
+def test_retry_pending_jobs_keeps_jobs_that_are_not_failed_yet(mocker: MockerFixture, tmp_path: pathlib.Path) -> None:
+    state_file = tmp_path / "state.json"
+    state_file.write_text(
+        f'{{"{HOST}": {{"last_reboot": 900.0, "pending_jobs": [{{"job_id": 123, "since": 950.0}}]}}}}'
+    )
+    mocker.patch("reaper.should_restart_job", return_value=False)
+    mock_run_cmd = mocker.patch("reaper.run_cmd")
+    mocker.patch("time.time", return_value=1000.0)
+    config = reaper.ReaperConfig(dry_run=False, state_file=state_file)
+    reaper.retry_pending_jobs(HOST, config)
+    mock_run_cmd.assert_not_called()
+    assert reaper.read_host_states(config)[HOST].pending_jobs == [reaper.PendingJob(123, 950.0)]
+
+
+def test_remember_pending_jobs_dry_run_writes_nothing(
+    tmp_path: pathlib.Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    state_file = tmp_path / "state.json"
+    reaper.remember_pending_jobs(HOST, [123], reaper.ReaperConfig(dry_run=True, state_file=state_file))
+    assert f"[DRY-RUN] Would save 1 job(s) to retrigger for {HOST} on a later run: 123" in capsys.readouterr().out
+    assert not state_file.exists()
+
+
+def test_retry_pending_jobs_drops_jobs_older_than_24_hours(
+    mocker: MockerFixture, tmp_path: pathlib.Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    state_file = tmp_path / "state.json"
+    stale_since = 1000.0
+    state_file.write_text(
+        f'{{"{HOST}": {{"last_reboot": 900.0, "pending_jobs": [{{"job_id": 123, "since": {stale_since}}}]}}}}'
+    )
+    mock_should_restart = mocker.patch("reaper.should_restart_job")
+    mock_run_cmd = mocker.patch("reaper.run_cmd")
+    mocker.patch("time.time", return_value=stale_since + 24 * 60 * 60 + 1)
+    config = reaper.ReaperConfig(dry_run=False, state_file=state_file)
+    reaper.retry_pending_jobs(HOST, config)
+    mock_should_restart.assert_not_called()
+    mock_run_cmd.assert_not_called()
+    assert f"Dropping 1 job(s) pending for {HOST} for more than 24 hours: 123" in capsys.readouterr().out
+    assert reaper.read_host_states(config)[HOST].pending_jobs == []
+
+
+def test_read_host_states_migrates_legacy_reboot_timestamps(tmp_path: pathlib.Path) -> None:
+    state_file = tmp_path / "state.json"
+    state_file.write_text(f'{{"{HOST}": 1000.0}}')
+    states = reaper.read_host_states(reaper.ReaperConfig(state_file=state_file))
+    assert states == {HOST: reaper.HostState(last_reboot=1000.0, pending_jobs=[])}
+
+
+def test_read_host_states_migrates_bare_pending_job_ids(tmp_path: pathlib.Path) -> None:
+    state_file = tmp_path / "state.json"
+    state_file.write_text(f'{{"{HOST}": {{"last_reboot": 900.0, "pending_jobs": [123]}}}}')
+    states = reaper.read_host_states(reaper.ReaperConfig(state_file=state_file))
+    assert states[HOST].pending_jobs == [reaper.PendingJob(123, 900.0)]
+
+
 def test_reap_no_state_disables_state_file(mocker: MockerFixture) -> None:
     mock_handle = mocker.patch("reaper.handle_host")
     reaper.reap(no_lock=True, no_state=True, dry_run=True)

@@ -14,6 +14,7 @@ import concurrent.futures
 import contextlib
 import fcntl
 import json
+import math
 import netrc
 import os
 import shlex
@@ -89,6 +90,7 @@ for entry in os.scandir('/proc'):
 """.strip()
 
 FAILED_JOB_RESULTS = frozenset({"failed", "incomplete", "parallel_failed", "timeout_exceeded"})
+PENDING_JOB_MAX_AGE_SECONDS = 24 * 60 * 60
 
 
 @dataclass(frozen=True)
@@ -296,29 +298,143 @@ def wait_for_host(host: str, config: ReaperConfig, *, deadline: float | None = N
     return False
 
 
-def read_reboot_state(config: ReaperConfig) -> dict[str, object]:
-    """Return the host to last-reboot-time mapping, empty if disabled, missing or corrupt."""
+@dataclass(frozen=True)
+class PendingJob:
+    """Job awaiting a retrigger, with the time it was found to need one."""
+
+    job_id: int
+    since: float
+
+
+@dataclass
+class HostState:
+    """State kept per hypervisor: its last reboot and the jobs still awaiting a retrigger."""
+
+    last_reboot: float | None = None
+    pending_jobs: list[PendingJob] = field(default_factory=list)
+
+
+def _as_timestamp(value: object) -> float | None:
+    """Return a finite numeric timestamp as float, or None for non-numeric and unrepresentable values."""
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return None
+    try:
+        timestamp = float(value)
+    except OverflowError:
+        return None
+    return timestamp if math.isfinite(timestamp) else None
+
+
+def _as_pending_job(value: object, fallback_since: float) -> PendingJob | None:
+    """Parse a pending job entry, accepting a bare job ID as written by older versions."""
+    if isinstance(value, dict):
+        job_id = value.get("job_id")
+        since = _as_timestamp(value.get("since"))
+    else:
+        job_id, since = value, None
+    if isinstance(job_id, bool) or not isinstance(job_id, int):
+        return None
+    return PendingJob(job_id, fallback_since if since is None else since)
+
+
+def _parse_host_state(value: object) -> HostState:
+    """Parse one host entry, accepting the legacy plain last-reboot timestamp."""
+    if not isinstance(value, dict):
+        return HostState(last_reboot=_as_timestamp(value))
+    last_reboot = _as_timestamp(value.get("last_reboot"))
+    raw_jobs = value.get("pending_jobs")
+    if not isinstance(raw_jobs, list):
+        return HostState(last_reboot)
+    since = last_reboot if last_reboot is not None else time.time()
+    return HostState(last_reboot, [job for raw in raw_jobs if (job := _as_pending_job(raw, since)) is not None])
+
+
+def read_host_states(config: ReaperConfig) -> dict[str, HostState]:
+    """Return the per-host state, empty if disabled, missing or corrupt."""
     if config.state_file is None:
         return {}
     try:
         data = json.loads(config.state_file.read_text())
     except (OSError, ValueError):
         return {}
-    return data if isinstance(data, dict) else {}
+    if not isinstance(data, dict):
+        return {}
+    return {host: _parse_host_state(value) for host, value in data.items() if isinstance(host, str)}
+
+
+def _write_host_states(states: dict[str, HostState], config: ReaperConfig) -> OSError | None:
+    """Write the state atomically, returning the error if the write failed."""
+    if config.state_file is None:
+        return None
+    payload = {
+        host: {
+            "last_reboot": state.last_reboot,
+            "pending_jobs": [{"job_id": job.job_id, "since": job.since} for job in state.pending_jobs],
+        }
+        for host, state in states.items()
+    }
+    tmp_file = config.state_file.with_name(config.state_file.name + ".tmp")
+    try:
+        tmp_file.write_text(json.dumps(payload))
+        tmp_file.replace(config.state_file)
+    except OSError as e:
+        return e
+    return None
+
+
+def read_reboot_state(config: ReaperConfig) -> dict[str, float]:
+    """Return the host to last-reboot-time mapping, empty if disabled, missing or corrupt."""
+    return {
+        host: state.last_reboot for host, state in read_host_states(config).items() if state.last_reboot is not None
+    }
 
 
 def record_reboot(host: str, config: ReaperConfig) -> None:
-    """Record the current time as the last reboot of the host in the state file."""
+    """Record the current time as the last reboot of the host in the state file, keeping its pending jobs."""
     if config.state_file is None:
         return
     with _state_lock:
-        state = read_reboot_state(config) | {host: time.time()}
-        tmp_file = config.state_file.with_name(config.state_file.name + ".tmp")
-        try:
-            tmp_file.write_text(json.dumps(state))
-            tmp_file.replace(config.state_file)
-        except OSError as e:
-            print(f"Failed to record reboot of {host} in {config.state_file}: {e}")
+        states = read_host_states(config)
+        pending_jobs = states.get(host, HostState()).pending_jobs
+        states[host] = HostState(last_reboot=time.time(), pending_jobs=pending_jobs)
+        error = _write_host_states(states, config)
+    if error:
+        print(f"Failed to record reboot of {host} in {config.state_file}: {error}")
+
+
+def _store_pending_jobs(host: str, pending: list[PendingJob], config: ReaperConfig) -> None:
+    """Replace the pending jobs of one host, leaving every other host untouched."""
+    if config.state_file is None or config.dry_run:
+        return
+    with _state_lock:
+        states = read_host_states(config)
+        state = states.get(host, HostState())
+        states[host] = HostState(last_reboot=state.last_reboot, pending_jobs=pending)
+        error = _write_host_states(states, config)
+    if error:
+        print(f"Failed to save pending jobs of {host} in {config.state_file}: {error}")
+
+
+def remember_pending_jobs(host: str, jobs: list[int], config: ReaperConfig) -> None:
+    """Persist jobs awaiting a retrigger so a later run drains them once the host is responsive again."""
+    pending = read_host_states(config).get(host, HostState()).pending_jobs
+    known = {job.job_id for job in pending}
+    added = [job_id for job_id in jobs if job_id not in known]
+    if not added:
+        return
+    action = "[DRY-RUN] Would save" if config.dry_run else "Saving"
+    print(f"{action} {len(added)} job(s) to retrigger for {host} on a later run: {', '.join(map(str, added))}")
+    now = time.time()
+    _store_pending_jobs(host, [*pending, *(PendingJob(job_id, now) for job_id in added)], config)
+
+
+def forget_pending_jobs(host: str, jobs: list[int], config: ReaperConfig) -> None:
+    """Drop jobs from the pending list of the host once they were retriggered or expired."""
+    pending = read_host_states(config).get(host, HostState()).pending_jobs
+    handled = set(jobs)
+    remaining = [job for job in pending if job.job_id not in handled]
+    if len(remaining) != len(pending):
+        _store_pending_jobs(host, remaining, config)
 
 
 def boot_deadline(config: ReaperConfig) -> float:
@@ -541,8 +657,9 @@ def recover_for_jobs(host: str, jobs: list[int], config: ReaperConfig, *, host_d
     return True
 
 
-def restart_failed_jobs(jobs: list[int], config: ReaperConfig) -> None:
-    """Restart jobs that have failed."""
+def restart_failed_jobs(jobs: list[int], config: ReaperConfig) -> list[int]:
+    """Restart jobs that have failed, returning the IDs of the jobs restarted or to be restarted in a dry run."""
+    restarted: list[int] = []
     for job_id in jobs:
         if not should_restart_job(job_id, verbose=config.verbose):
             continue
@@ -552,6 +669,29 @@ def restart_failed_jobs(jobs: list[int], config: ReaperConfig) -> None:
         else:
             print(f"Retriggering job {job_id}...")
             run_cmd(retrigger_cmd, verbose=config.verbose, timeout=config.cmd_timeout)
+        restarted.append(job_id)
+    return restarted
+
+
+def retry_pending_jobs(host: str, config: ReaperConfig) -> None:
+    """Retrigger jobs left pending by earlier runs, dropping those older than the pending window."""
+    pending = read_host_states(config).get(host, HostState()).pending_jobs
+    if not pending:
+        return
+    now = time.time()
+    expired = [job for job in pending if now - job.since > PENDING_JOB_MAX_AGE_SECONDS]
+    if expired:
+        max_age_hours = PENDING_JOB_MAX_AGE_SECONDS // 3600
+        print(
+            f"Dropping {len(expired)} job(s) pending for {host} for more than {max_age_hours} hours: "
+            f"{', '.join(str(job.job_id) for job in expired)}"
+        )
+    retryable = [job.job_id for job in pending if job not in expired]
+    restarted: set[int] = set()
+    if retryable:
+        print(f"Checking job(s) left pending for {host} by earlier runs: {', '.join(map(str, retryable))}")
+        restarted = set(restart_failed_jobs(retryable, config))
+    forget_pending_jobs(host, [job.job_id for job in expired] + list(restarted), config)
 
 
 def trigger_actions(
@@ -560,8 +700,12 @@ def trigger_actions(
     config: ReaperConfig,
     *,
     host_down: bool = False,
-) -> None:
-    """Reboot the host unless it is already down, recover it if needed and re-trigger affected jobs."""
+) -> bool:
+    """Reboot the host unless it is already down, recover it if needed and re-trigger affected jobs.
+
+    Returns whether the host is ready for job retriggering. Jobs still unresolved because recovery failed are
+    persisted so a later run retriggers them once the host is back.
+    """
     if host_down:
         print(f"Host {host} is down, skipping reboot command.")
     else:
@@ -569,9 +713,11 @@ def trigger_actions(
 
     if (jobs or host_down) and not recover_for_jobs(host, jobs, config, host_down=host_down):
         print(f"!!! CRITICAL: {host} could not be recovered")
-        return
+        remember_pending_jobs(host, jobs, config)
+        return False
 
-    restart_failed_jobs(jobs, config)
+    forget_pending_jobs(host, restart_failed_jobs(jobs, config), config)
+    return True
 
 
 def check_libvirt_health(host: str, config: ReaperConfig) -> bool:
@@ -676,9 +822,11 @@ def handle_host(
             if jobs
             else f"No active jobs found using {host}."
         )
-        trigger_actions(host, jobs, config, host_down=host_down)
+        if not trigger_actions(host, jobs, config, host_down=host_down):
+            return
     elif config.verbose:
         print(f"Host {host} is clean and libvirt is healthy.")
+    retry_pending_jobs(host, config)
 
 
 def reap_all_hosts(config: ReaperConfig, concurrency: int = len(HYPERVISORS)) -> None:
@@ -846,7 +994,7 @@ def reap(  # ruff: ignore[too-many-arguments]
     ] = False,
     no_state: Annotated[
         bool,
-        typer.Option("--no-state", help="Ignore and do not update the reboot state file"),
+        typer.Option("--no-state", help="Ignore and do not update the state file of reboots and pending jobs"),
     ] = False,
 ) -> None:
     """Check hypervisors for zombies and reboot/retrigger jobs if found."""
