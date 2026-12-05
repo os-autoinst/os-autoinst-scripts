@@ -521,7 +521,8 @@ def test_hmc_force_reboot_without_lpar_mapping(mocker: MockerFixture, capsys: py
     mock_session.assert_not_called()
     output = capsys.readouterr().out
     assert "HMC fallback unavailable for s390zl99.oqa.prg2.suse.org" in output
-    assert f"no LPAR mapping for HMC host {HMC_HOST}" in output
+    assert "no LPAR mapping for s390zl99.oqa.prg2.suse.org" in output
+    assert f"no LPAR mapping for HMC host {HMC_HOST}" not in output
     assert "--hmc-lpar s390zl99.oqa.prg2.suse.org=LPAR_ID" in output
 
 

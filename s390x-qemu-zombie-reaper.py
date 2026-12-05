@@ -461,8 +461,7 @@ def hmc_force_reboot(host: str, config: ReaperConfig) -> bool:
     if lpar_id is None:
         report_hmc_unavailable(
             host,
-            f"no LPAR mapping for HMC host {config.hmc_host}. "
-            f"Map it with --hmc-lpar {host}=LPAR_ID or HMC_LPARS in .env.",
+            f"no LPAR mapping for {host}. Map it with --hmc-lpar {host}=LPAR_ID or HMC_LPARS in .env.",
         )
         return False
 
