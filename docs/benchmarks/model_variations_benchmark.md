@@ -41,6 +41,8 @@ We evaluated architectural, quantization, and context-size variations across the
 | **gemma-4-26B-A4B-it QAT + MTP** | `qat-UD-Q4_K_XL` + 0.23 GiB draft | 13.5 GiB | 3.8B / 25.2B (MoE) | 225 tok/s | n/a | **50.1 tok/s** | not separable (see below) | ~21.6 GiB |
 | **Inkling-2-Mini** | `UD-Q4_K_M` (Mainline_Support) | 15.47 GiB | 3.4B / 26.2B (MoE, 48 loop slots) | 65.99-79.73 tok/s | n/a | 12.29-5.06 tok/s | **48.0%** (24/50) | not measured |
 | **gemma-4-26B-A4B-it** (control, same build) | `UD-Q4_K_M` | 15.8 GiB | 3.8B / 25.2B (MoE) | 257.9 tok/s (60-token probe) | n/a | 30.83 tok/s (60-token probe) | **62.0%** (31/50) | ~23.8 GiB |
+| **Qwen4-35B-A3B** | `UD-Q4_K_M` | 35.18 GB (11.52 GB engram table) | 3.0B active / 36.3B + 20.5B table (MoE) | 84.4-132.5 tok/s | n/a | 15.0-22.5 tok/s | **60.7%** (51/84 audited) | ~40 GiB |
+| **gemma-4-26B-A4B-it** (control, build 12977) | `UD-Q4_K_M` | 15.8 GiB | 3.8B / 25.2B (MoE) | 144.6-252.8 tok/s | n/a | 12.1-16.1 tok/s | **42.9%** (36/84 audited) | ~23.8 GiB |
 
 
 Inkling and its control row: n = 50 jobs, host w26, image `ghcr.io/ggml-org/llama.cpp:server-b12627`
@@ -136,3 +138,9 @@ Exec=-hf unsloth/gemma-4-26B-A4B-it-GGUF:UD-Q4_K_M \
   --top-p 0.95 \
   --top-k 64
 ```
+
+Qwen4 rows: n = 84 audited tickets, both arms on image `60d87f234f86` (build `b12977`, commit `1579b0254`),
+64 threads, `--ctx-size 65536`, `q8_0` KV, `--no-mmproj`; control with the production sampling
+(`top_k 64`, `min_p 0.05`), candidate with the card's (`--jinja --top-k 20 --min-p 0`). Paired difference
++17.9 points, 95% CI [+6.0, +31.0] over tickets. The candidate's 60.7% and the control's 42.9% are on the
+audited sample, unlike the 50-row accuracies around them.

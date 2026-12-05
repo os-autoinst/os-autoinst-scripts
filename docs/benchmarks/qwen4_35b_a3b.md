@@ -133,3 +133,31 @@ python3 scripts/benchmarking/score_verdicts.py /tmp/v2-027-cand.json \
 
 The 8 rows only the control got right are the place to look before adopting: they are the candidate's
 regressions, not aggregate noise.
+
+## Verdict
+
+**Adopt** `unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M` as the o3 triage backend, replacing
+`gemma-4-26B-A4B-it:UD-Q4_K_M`. All five pre-registered criteria hold:
+
+| Criterion | Bar | Measured |
+|---|---|---|
+| Accuracy on the audited sample | ≥ 56.0% | **60.7%** (51/84) |
+| Paired difference to the same-day control | CI excludes zero | **+17.9**, CI [+6.0, +31.0] |
+| Answered / timeouts | ≥ 82/84, ≤ 2 lost | 84/84, 0 lost |
+| Median job | ≤ 300 s | **195.6 s** |
+| Parse failures in the pre-screen | 0 | 0 |
+
+The deciding criterion is the paired difference: the candidate beats the control on 23 rows and loses on
+8, so the gain is not one arm's aggregate luck. The secondary finding is the class distribution — 42/39/3
+against the incumbent's 64/18/2 — which is the collapse `docs/benchmarks/README.md` names as what governs
+the next step, not a property of either sample.
+
+What deployment would have to carry, for the rollout unit that follows: the 35.18 GB weight set (or a
+fresh 35.18 GB download, which the 300 s container health window cannot cover — pre-pull first), the
+runner image at `b12977` or newer for `qwen4exp`, `--jinja --top-k 20 --min-p 0` from the card,
+`--ctx-size 65536`, `--no-mmproj`, and ~40 GiB of RAM against the incumbent's ~24 GiB.
+
+Two risks the rollout inherits: prefill is 1.5-2.5x slower, so p90 498.6 s sits close to the 600 s
+gateway budget; and the candidate's accuracy interval still contains the always-`test` baseline, so the
+quality claim is a point estimate with a positive paired difference, not a proven margin over a
+constant answer.
