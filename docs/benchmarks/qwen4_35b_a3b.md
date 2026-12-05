@@ -72,3 +72,64 @@ size costs about 3 × 18.6 s ≈ 56 s of prefill plus decode; a decode-bound ans
 ~55 s at 18 tok/s. Both fit, so no arm is disqualified by the budget before the replay — but the
 candidate's margin is thinner than the incumbent's (235 s median recorded on the retired build; the
 re-measurement on `b12977` is the number that counts).
+
+## Pre-screen
+
+10 jobs on the audited sample: 7/10 correct, all 10 answered, zero parse failures, median 206.2 s. The
+kill gate (parse rate < 9/10 or accuracy < 40%) passed, so the full replay ran. The prefix is 9
+product / 1 test and the arm answers `product` on 8 of 10, so this figure does not forecast the balanced
+sample — it only clears the gate.
+
+Replay: 84 jobs per arm, `run_investigate_eval.py --llm-timeout 600 --retries 1`, concurrency 1, both
+arms on build `b12977`; control on w27:8080 and candidate on w26:8082 concurrently, so no arm competed
+for CPU with the other.
+
+## Accuracy
+
+| Arm | Accuracy | 95% CI (tickets) | Answered | Median | p90 |
+|---|---|---|---|---|---|
+| Qwen4-35B-A3B `UD-Q4_K_M` (8082) | **60.7%** (51/84) | [50.0, 71.4] | 84/84 | 195.6 s | 498.6 s |
+| gemma-4-26B-A4B `UD-Q4_K_M` (8080, control) | **42.9%** (36/84) | — | 80/84, 4 misses | 230.1 s | 502.5 s |
+
+Paired comparison, 1000-resample cluster bootstrap over 84 tickets: **+17.9 points, 95% CI
+[+6.0, +31.0]**. Rows only the candidate got right: 23. Rows only the control got right: 8.
+
+Class behaviour separates the two arms more than the accuracy gap does:
+
+| Arm | predicted Product | predicted Test | predicted Infra |
+|---|---|---|---|
+| Qwen4-35B-A3B | 42 | 39 | 3 |
+| gemma-4-26B-A4B | 64 | 18 | 2 |
+
+The incumbent's single-class collapse (`docs/benchmarks/README.md`, 66 of 84 on build 8740) persists on
+`b12977` at 64 of 84; the candidate spreads its answers across the three classes.
+
+Two limits of this measurement, stated so the numbers are not read as stronger than they are:
+
+- The candidate's own interval [50.0, 71.4] contains the 56.0% always-`test` baseline. "Above the
+  constant baseline" is true of the point estimate and is the pre-registered criterion, but it is not
+  established at 95%.
+- The control's 42.9% against the 51.2% recorded on build `b8740` lies inside that run's own interval
+  [40.5, 60.7]. One run per build cannot separate a build effect from sampling noise at temperature 1.0,
+  so this is not evidence that the new build regressed the incumbent.
+
+## Latency
+
+Candidate median 195.6 s, p90 498.6 s, all 84 answered. Control median 230.1 s, p90 502.5 s, 4 jobs lost
+to the 900 s per-job ceiling. Both arms sit inside the 600 s gateway budget at the median and neither at
+p90; the candidate wins the median despite the slower prefill in the throughput section, because its
+answers close faster — the tool-shaped probes spent ~400 characters in the thought channel against four
+to eight times that on the incumbent.
+
+## Per-job results
+
+Raw runs (o3): `/tmp/v2-027-cand.json` (candidate), `/tmp/v2-027-inc.json` (control), pre-screen
+`/tmp/v2-027-pre-b.json`. Score with:
+
+```sh
+python3 scripts/benchmarking/score_verdicts.py /tmp/v2-027-cand.json \
+  --prediction-key verdict --labels tests/data/eval_dataset_v2.json --control /tmp/v2-027-inc.json
+```
+
+The 8 rows only the control got right are the place to look before adopting: they are the candidate's
+regressions, not aggregate noise.
