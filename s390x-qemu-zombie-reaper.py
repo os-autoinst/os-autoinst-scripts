@@ -444,6 +444,16 @@ def report_hmc_unavailable(host: str, reason: str) -> None:
     print(f"HMC fallback unavailable for {host}: {reason}")
 
 
+def hmc_recovery_available(host: str, config: ReaperConfig) -> bool:
+    """Return whether an automated HMC reset and load is configured for the host."""
+    return (
+        config.hmc_fallback
+        and config.hmc_host is not None
+        and host in config.hmc_lpars
+        and hmc_credentials(config) is not None
+    )
+
+
 def hmc_force_reboot(host: str, config: ReaperConfig) -> bool:
     """Force a reset and load of the host's LPAR via the HMC, using its last-used load address."""
     if config.hmc_host is None:
@@ -557,6 +567,7 @@ def trigger_actions(
         issue_reboot(host, config)
 
     if (jobs or host_down) and not recover_for_jobs(host, jobs, config, host_down=host_down):
+        print(f"!!! CRITICAL: {host} could not be recovered")
         return
 
     restart_failed_jobs(jobs, config)
@@ -641,6 +652,8 @@ def check_host(host: str, config: ReaperConfig) -> tuple[str | None, bool]:
     if wait_for_host(host, config, deadline=reboot_deadline(host, config)):
         with contextlib.suppress(HostUnreachableError):
             return find_critical(host, config), False
+    if hmc_recovery_available(host, config):
+        return f"INFO: {host} is unreachable over SSH, automated HMC recovery is available.", True
     return f"!!! CRITICAL: {host} is unreachable over SSH", True
 
 
