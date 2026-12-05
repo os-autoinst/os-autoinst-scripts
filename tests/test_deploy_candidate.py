@@ -180,6 +180,46 @@ class TestDraftOptions(DeployCandidateTestCase):
         assert "--spec-draft-n-max '6'" in remote
         assert "--hf-file 'UD-Q4_K_M' --spec-type 'draft-mtp'" in remote
 
+    def test_model_path_replaces_the_hf_download(self) -> None:
+        _, remote = self.run_script(
+            "start",
+            "--model-path",
+            "/opt/llm/models/qwen4/UD-Q4_K_M-00001-of-00002.gguf",
+            "",
+            "8082",
+            "64",
+            "65536",
+        )
+        assert "--model '/opt/llm/models/qwen4/UD-Q4_K_M-00001-of-00002.gguf'" in remote
+        assert "-hf" not in remote
+        assert "--hf-file" not in remote
+
+    def test_model_path_and_server_args_combine_with_positionals(self) -> None:
+        _, remote = self.run_script(
+            "start",
+            "--model-path",
+            "/opt/llm/models/qwen4/qwen4-q4km-00001-of-00002.gguf",
+            "--server-args",
+            "--jinja --top-k 20 --min-p 0",
+            "",
+            "8082",
+            "64",
+            "65536",
+        )
+        assert "--model '/opt/llm/models/qwen4/qwen4-q4km-00001-of-00002.gguf'" in remote
+        assert "--ctx-size 65536" in remote
+        assert '--top-k 64 --jinja --top-k 20 --min-p 0"' in remote
+
+    def test_server_args_follow_the_hardcoded_sampling(self) -> None:
+        _, remote = self.run_script(
+            "start",
+            "--server-args",
+            "--jinja",
+            "unsloth/gemma-4-26B-A4B-it-GGUF@UD-Q4_K_M",
+            "8083",
+        )
+        assert '--temp 1.0   --top-p 0.95   --top-k 64 --jinja"' in remote
+
 
 if __name__ == "__main__":
     unittest.main()
