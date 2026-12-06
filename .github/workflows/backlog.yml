@@ -4,6 +4,9 @@ name: Check SUSE QA Tools WIP-Limit and set due dates
 on:
   schedule:
     - cron: '0 4 * * *'
+
+permissions: {}
+
 env:
   redmine_api_key: ${{ secrets.REDMINE_API_KEY }}
 jobs:

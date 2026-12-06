@@ -27,6 +27,8 @@ on:
   repository_dispatch:
     types: [obs-pr-repair]
 
+permissions: {}
+
 jobs:
   obs-pr-repair:
     name: Diagnose and repair OBS PR staging
