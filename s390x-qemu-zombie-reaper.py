@@ -313,8 +313,8 @@ def _as_timestamp(value: object) -> float | None:
 def read_reboot_state(config: ReaperConfig) -> dict[str, float]:
     """Return the host to last-reboot-time mapping, empty if disabled, missing or corrupt.
 
-    Entries older than REBOOT_STATE_MAX_AGE_SECONDS and non-numeric entries are dropped so a
-    long-forgotten or malformed reboot cannot masquerade as a recent one.
+    Entries older than max(REBOOT_STATE_MAX_AGE_SECONDS, max_wait_minutes expressed in seconds) and
+    non-numeric entries are dropped so a long-forgotten or malformed reboot cannot masquerade as a recent one.
     """
     if config.state_file is None:
         return {}
