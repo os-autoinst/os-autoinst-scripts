@@ -541,15 +541,14 @@ def issue_reboot(host: str, config: ReaperConfig) -> None:
     run_cmd(reboot_cmd, check=False, verbose=config.verbose, timeout=config.ssh_timeout + 15)
 
 
-def recover_for_jobs(host: str, jobs: list[int], config: ReaperConfig, *, host_down: bool) -> bool:
+def recover_for_jobs(host: str, jobs: list[int], config: ReaperConfig) -> bool:
     """Wait for the host to be back (or force it via HMC) and apply the stability delay. False if it did not return.
 
     A host flagged as down may merely be slow to finish booting, so it gets the same SSH wait window as any
     other host before the HMC reset is attempted.
     """
     if config.dry_run:
-        if not host_down:
-            print(f"[DRY-RUN] Would wait for {host} to be responsive over SSH.")
+        print(f"[DRY-RUN] Would wait for {host} to be responsive over SSH.")
         if config.hmc_fallback:
             print(f"[DRY-RUN] Would force reset and load {host} via HMC if it stays unresponsive.")
         if jobs:
@@ -590,7 +589,7 @@ def trigger_actions(
     else:
         issue_reboot(host, config)
 
-    if (jobs or host_down) and not recover_for_jobs(host, jobs, config, host_down=host_down):
+    if (jobs or host_down) and not recover_for_jobs(host, jobs, config):
         return
 
     restart_failed_jobs(jobs, config)

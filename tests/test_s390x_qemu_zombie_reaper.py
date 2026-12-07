@@ -445,14 +445,14 @@ def test_recover_host_does_not_record_reboot_when_hmc_fails(mocker: MockerFixtur
     assert reaper.read_reboot_state(config) == {}
 
 
-def test_recover_for_jobs_host_down_waits_for_ssh_before_hmc(mocker: MockerFixture) -> None:
+def test_recover_for_jobs_waits_for_ssh_before_hmc(mocker: MockerFixture) -> None:
     manager = mocker.Mock()
     mock_wait = mocker.patch("reaper.wait_for_host", side_effect=[False, True])
     mock_hmc = mocker.patch("reaper.hmc_force_reboot", return_value=True)
     manager.attach_mock(mock_wait, "wait")
     manager.attach_mock(mock_hmc, "hmc")
     config = reaper.ReaperConfig(dry_run=False)
-    assert reaper.recover_for_jobs(HOST, [], config, host_down=True) is True
+    assert reaper.recover_for_jobs(HOST, [], config) is True
     assert manager.mock_calls == [
         mocker.call.wait(HOST, config, deadline=mocker.ANY),
         mocker.call.hmc(HOST, config),
@@ -460,12 +460,17 @@ def test_recover_for_jobs_host_down_waits_for_ssh_before_hmc(mocker: MockerFixtu
     ]
 
 
-def test_recover_for_jobs_host_down_skips_hmc_when_ssh_returns(mocker: MockerFixture) -> None:
+def test_recover_for_jobs_skips_hmc_when_ssh_returns(mocker: MockerFixture) -> None:
     mock_wait = mocker.patch("reaper.wait_for_host", return_value=True)
     mock_hmc = mocker.patch("reaper.hmc_force_reboot")
-    assert reaper.recover_for_jobs(HOST, [], reaper.ReaperConfig(dry_run=False), host_down=True) is True
+    assert reaper.recover_for_jobs(HOST, [], reaper.ReaperConfig(dry_run=False)) is True
     mock_wait.assert_called_once()
     mock_hmc.assert_not_called()
+
+
+def test_recover_for_jobs_dry_run_announces_ssh_wait(capsys: pytest.CaptureFixture[str]) -> None:
+    assert reaper.recover_for_jobs(HOST, [], reaper.ReaperConfig(dry_run=True)) is True
+    assert f"[DRY-RUN] Would wait for {HOST} to be responsive over SSH." in capsys.readouterr().out
 
 
 @pytest.fixture(autouse=True)
