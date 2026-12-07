@@ -1,6 +1,9 @@
 ---
 name: ci
 on: [push, pull_request]
+
+permissions: {}
+
 jobs:
   test:
     runs-on: ubuntu-latest

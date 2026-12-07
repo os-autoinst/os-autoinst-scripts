@@ -5,6 +5,9 @@ on:
   schedule:
     - cron: '0 4 * * 6'
   workflow_dispatch:
+
+permissions: {}
+
 jobs:
   obs-check-package-origin:
     runs-on: ubuntu-latest
