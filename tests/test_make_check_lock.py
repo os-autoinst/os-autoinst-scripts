@@ -5,9 +5,13 @@ import shutil
 import subprocess
 from pathlib import Path
 
+import pytest
+
 MAKE = shutil.which("make") or "make"
 REPO_ROOT = Path(__file__).resolve().parent.parent
 TOOL_CONFIG_FILES = ("pyproject.toml", "uv.lock", "Makefile", ".setup.mk")
+
+pytestmark = pytest.mark.skipif(shutil.which("uv") is None, reason="uv is not installed")
 
 
 def run_check_lock(directory: Path) -> subprocess.CompletedProcess[str]:

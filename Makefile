@@ -93,7 +93,11 @@ check-conventions: ## Check project conventions
 	fi
 .PHONY: check-lock
 check-lock: ## Verify uv.lock is in sync with pyproject.toml
+ifeq ($(UV_AVAILABLE),1)
 	uv lock --check
+else
+	@echo "Command 'uv' not found, can not verify that uv.lock is in sync with pyproject.toml"
+endif
 
 .PHONY: check-ty
 check-ty: ## Run ty type checker
