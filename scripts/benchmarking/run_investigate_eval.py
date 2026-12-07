@@ -188,7 +188,7 @@ def load_dataset(path: str) -> list[dict[str, Any]]:
     return entries
 
 
-def write_report(path: str | Path, payload: dict[str, Any]) -> None:
+def write_report(path: str | Path, payload: dict[str, Any] | list[dict[str, Any]]) -> None:
     """Write the report atomically so a killed run never leaves invalid JSON behind."""
     target = Path(path)
     handle_fd, temp_name = tempfile.mkstemp(dir=target.parent, prefix=f".{target.name}.", suffix=".tmp")

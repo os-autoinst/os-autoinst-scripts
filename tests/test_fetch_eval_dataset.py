@@ -8,7 +8,7 @@ import json
 import sys
 import unittest
 from collections import Counter
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 from unittest import mock
 
 from scripts.benchmarking import fetch_eval_dataset as fetch
@@ -69,7 +69,7 @@ class TestFetchEvalDataset(unittest.TestCase):
         ]
         for case in cases:
             with self.subTest(desc=case["desc"]):
-                res = parse_llm_comment(case["text"])
+                res = parse_llm_comment(cast("str", case["text"]))
                 if case["expected_class"] is None:
                     assert res is None
                 else:
@@ -99,7 +99,7 @@ class TestFetchEvalDataset(unittest.TestCase):
         ]
         for case in cases:
             with self.subTest(desc=case["desc"]):
-                assert classify_bugref(case["ref"]) == case["expected"]
+                assert classify_bugref(cast("str", case["ref"])) == case["expected"]
 
     def test_extract_ground_truth_from_bugs_metadata(self) -> None:
         cases = [
@@ -138,7 +138,9 @@ class TestFetchEvalDataset(unittest.TestCase):
         ]
         for case in cases:
             with self.subTest(desc=case["desc"]):
-                gt = extract_ground_truth(case["job"], case["comments"])
+                gt = extract_ground_truth(
+                    cast("dict[str, Any]", case["job"]), cast("list[dict[str, Any]]", case["comments"])
+                )
                 assert gt is not None
                 assert gt.ground_truth_class == case["expected_class"]
                 assert gt.source == case["expected_source"]
@@ -180,7 +182,9 @@ class TestFetchEvalDataset(unittest.TestCase):
         ]
         for case in cases:
             with self.subTest(desc=case["desc"]):
-                gt = extract_ground_truth(case["job"], case["comments"])
+                gt = extract_ground_truth(
+                    cast("dict[str, Any]", case["job"]), cast("list[dict[str, Any]]", case["comments"])
+                )
                 assert gt is not None
                 assert gt.ground_truth_class == case["expected_class"]
                 assert gt.reference == case["expected_ref"]
@@ -245,7 +249,14 @@ class TestCorpusSelection(unittest.TestCase):
         ]
         for case in cases:
             with self.subTest(desc=case["desc"]):
-                assert in_window(case["job"], case["since"], case["until"]) == case["expected"]
+                assert (
+                    in_window(
+                        cast("dict[str, Any]", case["job"]),
+                        cast("dt.date | None", case["since"]),
+                        cast("dt.date | None", case["until"]),
+                    )
+                    == case["expected"]
+                )
 
     def test_row_references(self) -> None:
         cases = [
@@ -268,7 +279,7 @@ class TestCorpusSelection(unittest.TestCase):
         ]
         for case in cases:
             with self.subTest(desc=case["desc"]):
-                assert row_references(case["job"]) == case["expected"]
+                assert row_references(cast("dict[str, Any]", case["job"])) == case["expected"]
 
     def test_build_corpus_rows_applies_the_window_and_the_cap(self) -> None:
         jobs = [
@@ -302,8 +313,8 @@ class TestCorpusSelection(unittest.TestCase):
         for case in cases:
             with self.subTest(desc=case["desc"]):
                 with mock.patch.object(fetch, "_candidate_jobs", return_value=case.get("jobs", jobs)):
-                    rows = build_corpus_rows(selection=case["selection"])
-                assert Counter(row.reference for row in rows) == Counter(case["expected"])
+                    rows = build_corpus_rows(selection=cast("Selection", case["selection"]))
+                assert Counter(row.reference for row in rows) == Counter(cast("dict[str, int]", case["expected"]))
 
 
 def test_build_inventory_counts_months_and_references() -> None:

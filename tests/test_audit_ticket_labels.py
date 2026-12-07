@@ -6,7 +6,7 @@ from __future__ import annotations
 import json
 import sys
 from collections.abc import Callable
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import httpx
 import pytest
@@ -107,7 +107,7 @@ REFERENCE_CASES = [
 ]
 
 
-@pytest.mark.parametrize("case", REFERENCE_CASES, ids=[case["desc"] for case in REFERENCE_CASES])
+@pytest.mark.parametrize("case", REFERENCE_CASES, ids=cast("list[str]", [case["desc"] for case in REFERENCE_CASES]))
 def test_parse_reference(case: dict[str, Any]) -> None:
     reference = parse_reference(case["raw"])
     assert (reference.tracker, reference.tracker_id, reference.ticket_id) == case["expected"]
@@ -248,7 +248,7 @@ LABEL_CASES = [
 ]
 
 
-@pytest.mark.parametrize("case", LABEL_CASES, ids=[case["desc"] for case in LABEL_CASES])
+@pytest.mark.parametrize("case", LABEL_CASES, ids=cast("list[str]", [case["desc"] for case in LABEL_CASES]))
 def test_propose_label(case: dict[str, Any]) -> None:
     proposal = propose_label(case["ticket"])
 

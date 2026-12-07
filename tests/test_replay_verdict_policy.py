@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import io
 import json
 from typing import TYPE_CHECKING, Any
@@ -245,7 +246,7 @@ def test_fetch_missing_keeps_a_complete_cache_untouched(tmp_path: pathlib.Path) 
 
 def test_disputed_rows_takes_the_lowest_job_ids_of_the_disputed_class() -> None:
     rows = [_row(9, "test", None, ["needle-mismatch"]), _row(3, "test", None), _row(4, "product", None)]
-    control = {3: "product", 9: "product", 4: "test"}
+    control: dict[int, str | None] = {3: "product", 9: "product", 4: "test"}
     assert [row["job_id"] for row in replay_verdict_policy.disputed_rows(rows, control, 2)] == [3, 9]
 
 
@@ -255,7 +256,7 @@ def _question(
     recommendation: str = "test",
     shape: str = "needle-mismatch",
     signature: str = "needle-mismatch",
-) -> Any:
+) -> replay_verdict_policy.Question:
     """Build one spot check question with the evidence a real row carries."""
     return replay_verdict_policy.Question(
         number=number,
@@ -376,7 +377,7 @@ def test_format_spot_check_fills_the_recorded_verdict() -> None:
 
 def test_format_spot_check_escapes_a_pipe_in_a_cell() -> None:
     question = _question()
-    escaped = replay_verdict_policy.Question(**{**question.__dict__, "ticket_summary": "a | b"})
+    escaped = dataclasses.replace(question, ticket_summary="a | b")
     assert "a \\| b" in replay_verdict_policy.format_spot_check([escaped], {})
 
 

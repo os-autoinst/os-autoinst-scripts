@@ -58,7 +58,7 @@ class ProxyRunner:
         self.calls: list[tuple[str, dict[str, Any], int]] = []
         self.server: ProxyServer | None = None
         self.thread: threading.Thread | None = None
-        self.patcher: patch | None = None
+        self.patcher: Any = None
 
     def __enter__(self) -> Self:
         """Start the stubbed proxy and return it."""
@@ -87,6 +87,7 @@ class ProxyRunner:
 
     def post(self, body: dict[str, Any]) -> tuple[int, bytes]:
         """Send one chat-completion request through the proxy."""
+        assert self.server
         request = urllib.request.Request(
             f"http://127.0.0.1:{self.server.server_address[1]}/v1/chat/completions",
             data=json.dumps(body).encode(),

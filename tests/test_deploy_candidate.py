@@ -9,6 +9,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from typing import cast
 
 SCRIPT = Path(__file__).resolve().parent.parent / "scripts/benchmarking/deploy_candidate.sh"
 BASH = shutil.which("bash") or "/bin/bash"
@@ -163,7 +164,7 @@ class TestDraftOptions(DeployCandidateTestCase):
                     "unsloth/gemma-4-26B-A4B-it-GGUF@UD-Q4_K_M",
                     "8083",
                 )
-                assert case["expected"] in remote
+                assert cast("str", case["expected"]) in remote
                 assert "--name llama-bench-8083" in remote
 
     def test_spec_type_and_n_max_reach_the_server(self) -> None:

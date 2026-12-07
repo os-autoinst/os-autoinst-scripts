@@ -280,7 +280,7 @@ Distribution and performance comparison:
 |---|---|---|---|
 | Verdict distribution | 8 product / 8 test / 4 infra | 20 product / 0 test / 0 infra | 19 product / 1 test / 0 infra |
 | Correct vs Ground Truth | 9/20 (45.0%) | 15/20 (75.0%) | 16/20 (80.0%) |
-| Product precision / recall | 42.1% / 53.3% | 75.0% / 100.0% | 78.9% / 100.0% |
+| Product precision / recall | 75.0% / 40.0% | 75.0% / 100.0% | 78.9% / 100.0% |
 | Test precision / recall | 37.5% / 60.0% | — / 0.0% | 100.0% / 20.0% |
 | Agreement with stored E4B | 20/20 (100%) | 8/20 (40.0%) | 9/20 (45.0%) |
 | Agreement with benchmark 8740 | 8/20 (40.0%) | 20/20 (100%) | 19/20 (95.0%) |

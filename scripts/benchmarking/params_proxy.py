@@ -65,7 +65,7 @@ def truncate_messages(body: dict[str, Any], max_chars: int) -> dict[str, Any]:
     """Return `body` with every message cut to its first `max_chars` characters.
 
     A deployment whose context ends before the prompt does keeps the head of each message and drops the
-    tail, so a measurement of that shape cuts the same way. `truncated` counts the messages cut.
+    tail, so a measurement of that shape cuts the same way.
     """
     if not max_chars:
         return body
@@ -151,7 +151,7 @@ class ProxyServer(ThreadingHTTPServer):
 class ProxyHandler(BaseHTTPRequestHandler):
     """Serve one chat-completion request with the injected parameters applied."""
 
-    server: ProxyServer
+    server: ProxyServer  # ty: ignore[incompatible-mutable-override]
 
     def do_POST(self) -> None:
         """Merge the injected parameters, forward, and relay the response bytes unchanged."""
