@@ -183,7 +183,7 @@ The planning notes state: "Production runner … build 8740 (`e34f04215`) — al
 | assistant drafter runs as `draft-simple` | a `gemma4-assistant` drafter is an MTP head sharing the target KV and must run as `draft-mtp`; `draft-simple` expects a standalone draft context | `common/speculative.cpp` L1808, L2244 @ master |
 | MTP is unavailable for gemma-4 | true on 8740 (`// NextN/MTP tensors are currently ignored`), false on master (`blk.%d.nextn.*` supported) | `src/llama-arch.cpp` L757 @ `e34f04215`, L1246 @ master |
 
-Planning consequence: the deployment step pins a specific newer image tag via `deploy_candidate.sh` (in the o3-config repository) `--image …`,
+Planning consequence: the deployment step pins a specific newer image tag via `deploy_candidate.sh` (in `scripts/benchmarking/`) `--image …`,
 records the build string from `/props`, and treats "no such flag in this build" as the H1 falsifier
 rather than as a model-quality signal. The harness flags are implemented against the
 master spelling (`--spec-draft-hf`, `--spec-draft-model`, `--spec-type`, `--spec-draft-n-max`).

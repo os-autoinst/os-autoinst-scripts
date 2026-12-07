@@ -13,7 +13,7 @@
 
 The recorded production build 8740 predates the draft-model rework: its `--spec-type` accepts only
 the n-gram types and `src/llama-arch.cpp` marks NextN/MTP tensors as "reserved for future MTP
-support". The `:server` tag floats, so this run pins a specific tag and records the build string. The deploy step is `deploy_candidate.sh`, which lives in the o3-config repository:
+support". The `:server` tag floats, so this run pins a specific tag and records the build string. The deploy step is `deploy_candidate.sh`, in `scripts/benchmarking/`:
 
 ```sh
 deploy_candidate.sh start --worker <worker> \

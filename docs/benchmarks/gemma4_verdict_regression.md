@@ -46,7 +46,7 @@ answers `Product bug`, including the four the dataset's stored `llm_verdict` fie
 (`6317910`, `6317892`, `6315059`, `6315020`). Latency is above the 158 s reference but well inside
 the 600 s LLM timeout; the two run-2 jobs above it (690.8 s, 780.2 s) still completed.
 
-Reproduction (`deploy_candidate.sh` is in the o3-config repository):
+Reproduction (`deploy_candidate.sh` is in `scripts/benchmarking/`):
 
 ```sh
 deploy_candidate.sh stop --worker <worker> 8082
