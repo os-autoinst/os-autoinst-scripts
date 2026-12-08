@@ -3,6 +3,8 @@ name: 'Perl static checks'
 
 on: [push, pull_request]
 
+permissions: {}
+
 jobs:
   perl-lint-checks:
     permissions:
@@ -12,5 +14,5 @@ jobs:
     container:
       image: registry.opensuse.org/devel/openqa/containers/os-autoinst_dev
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - run: GITHUB_ACTIONS=1 make test-tidy

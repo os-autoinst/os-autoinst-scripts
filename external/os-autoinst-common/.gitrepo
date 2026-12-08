@@ -6,7 +6,7 @@
 [subrepo]
 	remote = git@github.com:os-autoinst/os-autoinst-common.git
 	branch = master
-	commit = e9a35c74028cb8f1e64a4d787d5751dd7b0790c8
+	commit = 462cc6a0fb3e855ed9a1944a29a2675e99b0dfb6
 	parent = 09dd69d52587226de72761619376ebb4075506e4
 	method = merge
-	cmdver = 0.4.6
+	cmdver = 0.4.9
