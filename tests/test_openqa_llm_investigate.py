@@ -934,8 +934,8 @@ def test_investigate_context_tokens_keep_small_test_commits_and_cut_the_analysis
     llm_investigate.investigate("123", log_lines=100000, context_tokens=4096)
 
     prompt = _prompt_sent(client)
-    assert f"{_COMMITS_SECTION}Failure analysis (context window of 100 lines, truncated to fit 4096" in prompt
-    assert "--context-tokens budget reached" in prompt
+    assert f"{_COMMITS_SECTION}Failure analysis (context window of 100 lines, truncated to fit 2048" in prompt
+    assert "input token budget reached" in prompt
     assert len(prompt) <= (4096 - llm_investigate.RESPONSE_RESERVE_TOKENS) * llm_investigate.CHARS_PER_TOKEN
 
 
@@ -950,9 +950,9 @@ def test_investigate_context_tokens_drop_large_test_commits_before_the_analysis(
 
     llm_investigate.investigate("123", log_lines=100000, context_tokens=4096)
 
-    mock_log.info.assert_any_call("Test commits left out to fit --context-tokens=%d", 4096)
+    mock_log.info.assert_any_call("Test commits left out to fit %d input tokens", 2048)
     assert "Test commits since" not in _prompt_sent(client)
-    assert "--context-tokens budget reached" in _prompt_sent(client)
+    assert "input token budget reached" in _prompt_sent(client)
 
 
 def test_fit_context_drops_test_commits_only_when_the_analysis_needs_their_room() -> None:
@@ -960,7 +960,7 @@ def test_fit_context_drops_test_commits_only_when_the_analysis_needs_their_room(
     commits = "Test commits since the last good job:\n" + "x" * 30 + "\n\n"
     fields = dict.fromkeys(names, "") | {"commits_section": commits, "analysis": "a\n" * 2000}
     opts = llm_investigate.Options("u", "m", None, 1, 100, 500, 100, 20, context_tokens=0)
-    note = llm_investigate.CONTEXT_TRUNCATED_NOTE.format(context_tokens=0)
+    note = llm_investigate.CONTEXT_TRUNCATED_NOTE.format(input_tokens=0)
     overhead = len(llm_investigate.INTRO_TEMPLATE.format(**fields | {"analysis": "", "truncated": note}))
     room = overhead + llm_investigate.OMISSION_NOTE_CHARS + len(commits) // 2
     tokens = llm_investigate.RESPONSE_RESERVE_TOKENS + int(-(-room // llm_investigate.CHARS_PER_TOKEN))
@@ -970,7 +970,7 @@ def test_fit_context_drops_test_commits_only_when_the_analysis_needs_their_room(
     short = llm_investigate._fit_context(fields | {"analysis": "a\n"}, dataclasses.replace(opts, context_tokens=tokens))
 
     assert not fitted["commits_section"]
-    assert "--context-tokens budget reached" in fitted["analysis"]
+    assert "input token budget reached" in fitted["analysis"]
     assert short["commits_section"] == commits
 
 
@@ -1055,15 +1055,15 @@ _ANALYSIS_CUT = "The failure analysis was cut to {}; the LLM did not see its end
 @pytest.mark.parametrize(
     ("options", "test_log", "notes"),
     [
-        ({"log_lines": 100000}, None, []),
+        ({"log_lines": 100000, "context_tokens": 65536}, None, []),
         ({"log_lines": 3}, None, [_ANALYSIS_CUT.format("its first 3 lines")]),
-        ({"log_lines": 5000, "context_tokens": 4096}, None, [_ANALYSIS_CUT.format("fit 4096 tokens")]),
+        ({"log_lines": 5000, "context_tokens": 4096}, None, [_ANALYSIS_CUT.format("fit 2048 input tokens")]),
         (
             {"log_lines": 100000, "context_tokens": 4096},
             "".join(f"{i:07x} Fix isosize {'x' * 60}\n tests/installation/isosize.pm | 1 +\n" for i in range(10)),
             [
-                "The test commits since the last good job were left out of the prompt to fit 4096 tokens.",
-                _ANALYSIS_CUT.format("fit 4096 tokens"),
+                "The test commits since the last good job were left out of the prompt to fit 2048 input tokens.",
+                _ANALYSIS_CUT.format("fit 2048 input tokens"),
             ],
         ),
     ],
@@ -1104,10 +1104,24 @@ def test_investigate_context_tokens_caps_prompt(mocker: MockerFixture) -> None:
     llm_investigate.investigate("123", log_lines=100000, context_tokens=4096)
 
     prompt = _prompt_sent(client)
-    assert "--context-tokens budget reached" in prompt
-    assert "truncated to fit 4096 tokens" in prompt
+    assert "input token budget reached" in prompt
+    assert "truncated to fit 2048 input tokens" in prompt
     assert "line00000" in prompt
     assert len(prompt) <= (4096 - llm_investigate.RESPONSE_RESERVE_TOKENS) * llm_investigate.CHARS_PER_TOKEN
+
+
+def test_investigate_default_input_budget_caps_prompt(mocker: MockerFixture) -> None:
+    mocker.patch("llm_investigate.post_comment")
+    mocker.patch("llm_investigate.typer.echo")
+    mocker.patch("llm_investigate.analyze_job", return_value=_LONG_ANALYSIS)
+    client = setup_mock_client(mocker)
+
+    llm_investigate.investigate("123", log_lines=100000)
+
+    prompt = _prompt_sent(client)
+    assert "input token budget reached" in prompt
+    assert f"truncated to fit {llm_investigate.DEFAULT_INPUT_TOKENS} input tokens" in prompt
+    assert len(prompt) <= llm_investigate.DEFAULT_INPUT_TOKENS * llm_investigate.CHARS_PER_TOKEN
 
 
 def test_investigate_context_tokens_keeps_short_analysis(mocker: MockerFixture) -> None:
@@ -1130,7 +1144,7 @@ def test_investigate_context_tokens_too_small_exits(mocker: MockerFixture) -> No
         llm_investigate.investigate("123", context_tokens=2100)
 
     assert exc.value.code == 1
-    assert "--context-tokens=%d" in mock_log.error.call_args[0][0]
+    assert "input tokens leave no room" in mock_log.error.call_args[0][0]
     client.post.assert_not_called()
 
 
