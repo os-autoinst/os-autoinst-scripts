@@ -1166,6 +1166,31 @@ def test_investigate_default_input_budget_caps_prompt(mocker: MockerFixture) -> 
     assert len(prompt) <= llm_investigate.DEFAULT_INPUT_TOKENS * llm_investigate.CHARS_PER_TOKEN
 
 
+def test_cap_line_lengths_shortens_only_long_lines() -> None:
+    text = "short\n" + "x" * 10 + "\n"
+
+    capped, cut = llm_investigate._cap_line_lengths(text, 5)
+
+    assert cut
+    assert capped == "short\nxxxxx [...]\n"
+    assert not llm_investigate._cap_line_lengths("short\n", 5)[1]
+
+
+def test_investigate_caps_long_analysis_lines(mocker: MockerFixture) -> None:
+    mock_post = mocker.patch("llm_investigate.post_comment")
+    mocker.patch("llm_investigate.typer.echo")
+    mocker.patch("llm_investigate.analyze_job", return_value="x" * 100000 + "\n")
+    client = setup_mock_client(mocker)
+
+    llm_investigate.investigate("123")
+
+    prompt = _prompt_sent(client)
+    assert f"{'x' * llm_investigate.ANALYSIS_LINE_MAX_CHARS} [...]" in prompt
+    assert "x" * (llm_investigate.ANALYSIS_LINE_MAX_CHARS + 1) not in prompt
+    note = f"Long lines of the failure analysis were shortened to {llm_investigate.ANALYSIS_LINE_MAX_CHARS} characters."
+    assert note in mock_post.call_args[0][2]
+
+
 def test_investigate_context_tokens_keeps_short_analysis(mocker: MockerFixture) -> None:
     mocker.patch("llm_investigate.post_comment")
     mocker.patch("llm_investigate.typer.echo")

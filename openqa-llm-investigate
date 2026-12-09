@@ -120,6 +120,7 @@ CHARS_PER_TOKEN = 1.9  # below the median of real prompts (2.28 with Gemma 4) so
 RESPONSE_RESERVE_TOKENS = 2048  # covers the three replies and the two follow-up questions
 # a conservative default for models whose usable context is not configured
 DEFAULT_INPUT_TOKENS = 32768
+ANALYSIS_LINE_MAX_CHARS = 500  # a single log or xfstests line must not crowd out the rest of the analysis
 OMISSION_NOTE_CHARS = 100
 COMMITS_MAX_SHARE = 0.1  # of the prompt characters; larger test commits are dropped before the analysis is cut
 PROMPT_EXTENSION_MAX_SHARE = 0.1  # of the prompt characters; a larger test-specific extension is cut
@@ -470,6 +471,15 @@ def _analyze(oqa: OpenQA, job_id: str, job: dict[str, Any], opts: Options) -> st
         sys.exit(1)
 
 
+def _cap_line_lengths(text: str, max_chars: int) -> tuple[str, bool]:
+    """Shorten lines of `text` to `max_chars` so one huge line cannot remove the rest of the analysis."""
+    lines = text.splitlines()
+    capped = [ln if len(ln) <= max_chars else f"{ln[:max_chars]} [...]" for ln in lines]
+    if capped == lines:
+        return text, False
+    return "\n".join(capped) + ("\n" if text.endswith("\n") else ""), True
+
+
 def _cap_lines(text: str, max_lines: int) -> tuple[str, bool]:
     """Keep the first `max_lines` lines of `text` behind an omission note; return it and whether it was cut."""
     lines = text.splitlines()
@@ -774,6 +784,11 @@ def _build_prompt(job: dict[str, Any], analysis: str, stats: dict[str, Any], opt
     extension = str(settings.get("LLM_PROMPT_EXTENSION") or "").strip()
     extension_text = f"\n\nAdditional instructions for this test:\n{extension}" if extension else ""
     commits = commits_section(stats.get("investigation"), job.get("testresults", []), analysis)
+    analysis, long_lines_cut = _cap_line_lengths(analysis, ANALYSIS_LINE_MAX_CHARS)
+    line_notes = []
+    if long_lines_cut:
+        log.info("Long analysis lines cut to %d characters", ANALYSIS_LINE_MAX_CHARS)
+        line_notes = [f"Long lines of the failure analysis were shortened to {ANALYSIS_LINE_MAX_CHARS} characters."]
     analysis, truncated = _cap_lines(analysis, opts.log_lines)
     if truncated:
         log.info("Failure analysis cut to --log-lines=%d; raise it if the cut-off tail matters", opts.log_lines)
@@ -798,7 +813,7 @@ def _build_prompt(job: dict[str, Any], analysis: str, stats: dict[str, Any], opt
         "prompt_extension_text": extension_text,
     }
     fitted = _fit_context(fields, opts)
-    return INTRO_TEMPLATE.format(**fitted), _cut_notes(fields, fitted, opts)
+    return INTRO_TEMPLATE.format(**fitted), [*line_notes, *_cut_notes(fields, fitted, opts)]
 
 
 def _gather_stats(
