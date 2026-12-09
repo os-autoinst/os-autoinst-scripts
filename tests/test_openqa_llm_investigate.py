@@ -1264,6 +1264,98 @@ def test_investigate_ollama_payload_without_context_tokens(mocker: MockerFixture
     assert _payload_sent(client)["options"] == {"temperature": pytest.approx(0.3)}
 
 
+def test_context_size_error_parses_the_reported_counts() -> None:
+    response = httpx.Response(
+        400,
+        request=httpx.Request("POST", "http://llm"),
+        json={"error": {"n_prompt_tokens": 90000, "n_ctx": 65536}},
+    )
+
+    error = llm_investigate._context_size_error(response)
+
+    assert error is not None
+    assert (error.n_ctx, error.n_prompt_tokens) == (65536, 90000)
+
+
+def test_context_size_error_ignores_other_responses() -> None:
+    request = httpx.Request("POST", "http://llm")
+
+    assert llm_investigate._context_size_error(httpx.Response(500, request=request)) is None
+    assert llm_investigate._context_size_error(httpx.Response(400, request=request, content=b"not json")) is None
+    assert llm_investigate._context_size_error(httpx.Response(400, request=request, json={"error": "nope"})) is None
+    assert llm_investigate._context_size_error(httpx.Response(400, request=request, json={"error": {}})) is None
+
+
+def test_investigate_retries_with_a_smaller_prompt_after_context_error(mocker: MockerFixture) -> None:
+    mock_log = mocker.patch("llm_investigate.log")
+    mocker.patch("llm_investigate.post_comment")
+    mocker.patch("llm_investigate.typer.echo")
+    mocker.patch("llm_investigate.analyze_job", return_value=_LONG_ANALYSIS)
+    client = setup_mock_client(mocker)
+    normal_post = client.post.side_effect
+    prompts = []
+
+    def post(url: str, json: dict[str, Any], *args: Any, **kwargs: Any) -> Any:
+        prompts.append(json["messages"][0]["content"])
+        if len(prompts) == 1:
+            return httpx.Response(
+                400,
+                request=httpx.Request("POST", url),
+                json={"error": {"n_prompt_tokens": 90000, "n_ctx": 65536}},
+            )
+        return normal_post(url, json, *args, **kwargs)
+
+    client.post.side_effect = post
+
+    llm_investigate.investigate("123", log_lines=100000)
+
+    assert client.post.call_count == 4
+    assert len(prompts[1]) < len(prompts[0])
+    assert "input token budget reached" in prompts[1]
+    assert any("retrying with" in ca.args[0] for ca in mock_log.warning.call_args_list)
+
+
+def test_investigate_exits_when_the_context_error_persists_after_a_retry(mocker: MockerFixture) -> None:
+    mock_log = mocker.patch("llm_investigate.log")
+    mocker.patch("llm_investigate.analyze_job", return_value=_LONG_ANALYSIS)
+    client = setup_mock_client(mocker)
+    client.post.side_effect = None
+    client.post.return_value = httpx.Response(
+        400,
+        request=httpx.Request("POST", "http://llm"),
+        json={"error": {"n_prompt_tokens": 90000, "n_ctx": 65536}},
+    )
+
+    with pytest.raises(SystemExit) as exc:
+        llm_investigate.investigate("123", log_lines=100000)
+
+    assert exc.value.code == 1
+    assert client.post.call_count == 2
+    assert "still rejects the retried prompt" in mock_log.exception.call_args[0][0]
+
+
+def test_investigate_exits_when_the_context_cannot_hold_the_prompt(mocker: MockerFixture) -> None:
+    mock_log = mocker.patch("llm_investigate.log")
+    mocker.patch("llm_investigate.analyze_job", return_value="short\n")
+    client = setup_mock_client(mocker)
+
+    def post(url: str, **_kwargs: Any) -> httpx.Response:
+        return httpx.Response(
+            400,
+            request=httpx.Request("POST", url),
+            json={"error": {"n_prompt_tokens": 4096, "n_ctx": 2048}},
+        )
+
+    client.post.side_effect = post
+
+    with pytest.raises(SystemExit) as exc:
+        llm_investigate.investigate("123")
+
+    assert exc.value.code == 1
+    assert "cannot hold the prompt" in mock_log.exception.call_args[0][0]
+    client.post.assert_called_once()
+
+
 def test_investigate_unexpected_response_shape_exits(mocker: MockerFixture) -> None:
     mock_log = mocker.patch("llm_investigate.log")
     client = setup_mock_client(mocker)
