@@ -906,6 +906,48 @@ _COMMITS_SECTION = (
 )
 
 
+def test_fit_context_drops_the_investigation_diff_when_it_leaves_no_room() -> None:
+    names = {name for _, name, _, _ in string.Formatter().parse(llm_investigate.INTRO_TEMPLATE) if name}
+    fields = dict.fromkeys(names, "") | {"investigation_section": "x" * 100000, "analysis": "a\n" * 2000}
+    opts = llm_investigate.Options("u", "m", None, 1, 100, 500, 100, 20, context_tokens=4096)
+
+    fitted = llm_investigate._fit_context(fields, opts)
+
+    assert not fitted["investigation_section"]
+    assert "input token budget reached" in fitted["analysis"]
+
+
+def test_fit_context_caps_an_oversized_prompt_extension() -> None:
+    names = {name for _, name, _, _ in string.Formatter().parse(llm_investigate.INTRO_TEMPLATE) if name}
+    fields = dict.fromkeys(names, "") | {"prompt_extension_text": "x" * 10000, "analysis": "short\n"}
+    opts = llm_investigate.Options("u", "m", None, 1, 100, 500, 100, 20, context_tokens=4096)
+
+    fitted = llm_investigate._fit_context(fields, opts)
+
+    assert len(fitted["prompt_extension_text"]) < 10000
+    assert "prompt extension truncated" in fitted["prompt_extension_text"]
+
+
+def test_cut_notes_mention_dropped_optional_sections() -> None:
+    opts = llm_investigate.Options("u", "m", None, 1, 100, 500, 100, 20, context_tokens=4096)
+    fields = {
+        "commits_section": "commits",
+        "investigation_section": "diff",
+        "prompt_extension_text": "extension",
+        "analysis": "analysis",
+        "truncated": "",
+    }
+    fitted = fields | {"commits_section": "", "investigation_section": "", "prompt_extension_text": ""}
+
+    notes = llm_investigate._cut_notes(fields, fitted, opts)
+
+    assert notes == [
+        "The test commits since the last good job were left out of the prompt to fit 2048 input tokens.",
+        "The investigation diff to the last good job was left out of the prompt to fit 2048 input tokens.",
+        "The per-test prompt extension was cut to fit 2048 input tokens.",
+    ]
+
+
 def test_investigate_prompt_shows_test_commits_since_last_good(mocker: MockerFixture) -> None:
     mocker.patch("llm_investigate.post_comment")
     mocker.patch("llm_investigate.typer.echo")

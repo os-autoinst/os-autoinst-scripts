@@ -122,6 +122,7 @@ RESPONSE_RESERVE_TOKENS = 2048  # covers the three replies and the two follow-up
 DEFAULT_INPUT_TOKENS = 32768
 OMISSION_NOTE_CHARS = 100
 COMMITS_MAX_SHARE = 0.1  # of the prompt characters; larger test commits are dropped before the analysis is cut
+PROMPT_EXTENSION_MAX_SHARE = 0.1  # of the prompt characters; a larger test-specific extension is cut
 TEMPERATURE = 0.3
 _PLACEHOLDER_REASON_RE = re.compile(r"\s*[\u2014-]\s*<?(?:your own )?(?:short )?reason>?\.?\s*$", re.IGNORECASE)
 
@@ -491,22 +492,51 @@ def _cap_chars(text: str, max_chars: int) -> str:
     return "\n".join([*kept, note]) + "\n"
 
 
-def _fit_context(fields: dict[str, Any], opts: Options) -> dict[str, Any]:
-    """Cut the analysis so the rendered prompt plus a response reserve fits the input budget (estimated).
+def _prompt_budget(fields: dict[str, Any], note: str, chars: int) -> int:
+    """Return the room left for the analysis after rendering the prompt without it."""
+    overhead = len(INTRO_TEMPLATE.format(**fields | {"analysis": "", "truncated": note}))
+    return chars - overhead - OMISSION_NOTE_CHARS
 
-    Test commits are dropped before the analysis is cut when they are longer than `COMMITS_MAX_SHARE` of the
-    prompt, or than the room they leave for the analysis.
+
+def _cap_prompt_extension(fields: dict[str, Any], chars: int, input_tokens: int) -> dict[str, Any]:
+    """Cut an oversized per-test extension so it cannot crowd out the failure analysis."""
+    extension = fields["prompt_extension_text"]
+    max_chars = int(PROMPT_EXTENSION_MAX_SHARE * chars)
+    if len(extension) <= max_chars:
+        return fields
+    log.info("Per-test prompt extension cut to fit %d input tokens", input_tokens)
+    marker = "\n[... prompt extension truncated ...]"
+    return fields | {"prompt_extension_text": extension[: max(0, max_chars - len(marker))] + marker}
+
+
+def _fit_context(fields: dict[str, Any], opts: Options) -> dict[str, Any]:
+    """Fit the rendered prompt plus a response reserve into the input budget (estimated).
+
+    Optional sections are left out before the analysis is cut because the analysis carries the failure itself.
     """
+    fields = dict(fields)
     input_tokens = _input_tokens(opts)
     note = CONTEXT_TRUNCATED_NOTE.format(input_tokens=input_tokens)
     chars = int(input_tokens * CHARS_PER_TOKEN)
-    overhead = len(INTRO_TEMPLATE.format(**fields | {"analysis": "", "truncated": note}))
-    budget = chars - overhead - OMISSION_NOTE_CHARS
+    fields = _cap_prompt_extension(fields, chars, input_tokens)
+    budget = _prompt_budget(fields, note, chars)
     commits = fields["commits_section"]
     too_large = len(commits) > COMMITS_MAX_SHARE * chars or len(commits) > budget
     if commits and too_large and len(fields["analysis"]) > budget:
         log.info("Test commits left out to fit %d input tokens", input_tokens)
-        return _fit_context(fields | {"commits_section": ""}, opts)
+        fields |= {"commits_section": ""}
+        budget = _prompt_budget(fields, note, chars)
+    for key, label in (
+        ("investigation_section", "Investigation diff"),
+        ("prompt_extension_text", "Per-test prompt extension"),
+    ):
+        if budget > 0:
+            break
+        if not fields[key]:
+            continue
+        log.info("%s left out to fit %d input tokens", label, input_tokens)
+        fields |= {key: ""}
+        budget = _prompt_budget(fields, note, chars)
     if budget <= 0:
         log.error(
             "%d input tokens leave no room for the analysis after the prompt and %d response tokens;"
@@ -721,11 +751,15 @@ def _submissions(client: httpx.Client, job: dict[str, Any]) -> dict[int, list[st
 
 
 def _cut_notes(fields: dict[str, Any], fitted: dict[str, Any], opts: Options) -> list[str]:
-    """Return notes for the reviewer on what the LLM did not see of the failure analysis and test commits."""
+    """Return notes for the reviewer on what the LLM did not see of the optional prompt sections."""
     tokens = f"fit {_input_tokens(opts)} input tokens"
     notes = []
     if fitted["commits_section"] != fields["commits_section"]:
         notes.append(f"The test commits since the last good job were left out of the prompt to {tokens}.")
+    if fitted["investigation_section"] != fields["investigation_section"]:
+        notes.append(f"The investigation diff to the last good job was left out of the prompt to {tokens}.")
+    if fitted["prompt_extension_text"] != fields["prompt_extension_text"]:
+        notes.append(f"The per-test prompt extension was cut to {tokens}.")
     if fitted["analysis"] != fields["analysis"]:
         notes.append(f"The failure analysis was cut to {tokens}; the LLM did not see its end.")
     elif fields["truncated"]:
