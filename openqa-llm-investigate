@@ -17,7 +17,7 @@ from enum import StrEnum
 from http import HTTPStatus
 from operator import itemgetter
 from pathlib import Path
-from typing import Annotated, Any
+from typing import TYPE_CHECKING, Annotated, Any
 from urllib.parse import urlparse, urlunparse
 
 import httpx
@@ -32,6 +32,9 @@ from openqa_llm_investigate.history import fetch_rows, is_reviewed, unreviewed_r
 from openqa_llm_investigate.http import AnalyzerError, NoFailedModulesError, OpenQA
 from openqa_llm_investigate.text import redact
 from openqa_llm_investigate.verdict import BISECT_RE, bisect_verdict, enforce_history_rules, restart_verdict
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 USER_AGENT = "openqa-llm-investigate (https://github.com/os-autoinst/os-autoinst-scripts)"
 DEFAULT_OPENQA_TIMEOUT: float = 90.0
@@ -274,6 +277,14 @@ class Options:
     print_prompt: bool = False
     job_id: str = ""
     exclude_group_regex: str = DEFAULT_EXCLUDE_GROUP_REGEX
+
+
+@dataclass
+class _Prompt:
+    """The first prompt of an investigation and the notes on what was cut to fit it."""
+
+    text: str
+    cut_notes: list[str]
 
 
 def _input_tokens(opts: Options) -> int:
@@ -632,20 +643,18 @@ def _chat(client: httpx.Client, opts: Options, prompt: str, stats: dict[str, Any
     return lines, brief, verdict
 
 
-def _chat_with_retry(  # ruff: ignore[too-many-arguments, too-many-positional-arguments]
+def _chat_with_retry(
     client: httpx.Client,
     opts: Options,
-    job: dict[str, Any],
-    analysis: str,
     stats: dict[str, Any],
-    prompt: str,
-    cut_notes: list[str],
+    prompt: _Prompt,
+    rebuild_prompt: Callable[[int], _Prompt],
 ) -> tuple[str, str, str, list[str]]:
     """Ask the three questions, retrying once with a smaller prompt if the server rejects its context size."""
     try:
-        lines, brief, verdict = _chat(client, opts, prompt, stats)
+        lines, brief, verdict = _chat(client, opts, prompt.text, stats)
     except ContextSizeError as e:
-        retry_tokens = _retry_input_tokens(e, prompt)
+        retry_tokens = _retry_input_tokens(e, prompt.text)
         if retry_tokens is None:
             log.exception(
                 "LLM context of %d tokens cannot hold the prompt and %d response tokens",
@@ -659,13 +668,13 @@ def _chat_with_retry(  # ruff: ignore[too-many-arguments, too-many-positional-ar
             e.n_ctx,
             retry_tokens,
         )
-        prompt, cut_notes = _build_prompt(job, analysis, stats, opts, input_tokens=retry_tokens)
+        prompt = rebuild_prompt(retry_tokens)
         try:
-            lines, brief, verdict = _chat(client, opts, prompt, stats)
+            lines, brief, verdict = _chat(client, opts, prompt.text, stats)
         except ContextSizeError:
             log.exception("LLM API still rejects the retried prompt")
             sys.exit(1)
-    return lines, brief, verdict, cut_notes
+    return lines, brief, verdict, prompt.cut_notes
 
 
 def _drop_placeholder_reasons(verdict: str) -> str:
@@ -921,6 +930,18 @@ def _build_prompt(
     return INTRO_TEMPLATE.format(**fitted), [*line_notes, *_cut_notes(fields, fitted, opts, input_tokens)]
 
 
+def _prompt_builder(
+    job: dict[str, Any], analysis: str, stats: dict[str, Any], opts: Options
+) -> Callable[[int], _Prompt]:
+    """Return a function that rebuilds the first prompt for a smaller input budget."""
+
+    def build(input_tokens: int) -> _Prompt:
+        text, notes = _build_prompt(job, analysis, stats, opts, input_tokens=input_tokens)
+        return _Prompt(text, notes)
+
+    return build
+
+
 def _gather_stats(
     oqa: OpenQA, client: httpx.Client, job_id: str, job: dict[str, Any], opts: Options
 ) -> tuple[dict[str, Any], bool]:
@@ -1028,7 +1049,10 @@ def _perform_investigation(client: httpx.Client, base_url: str, job_id: str, opt
         prompts = [prompt, BRIEF_QUESTION, _verdict_question(stats, opts)]
         typer.echo("\n\n".join(f"===== Prompt {i}/3 =====\n{p}" for i, p in enumerate(prompts, 1)))
         return
-    lines, brief, verdict, cut_notes = _chat_with_retry(client, opts, job, analysis, stats, prompt, cut_notes)
+
+    lines, brief, verdict, cut_notes = _chat_with_retry(
+        client, opts, stats, _Prompt(prompt, cut_notes), _prompt_builder(job, analysis, stats, opts)
+    )
     verdict = _enforce_bisect_rule(_drop_placeholder_reasons(verdict), stats["same_module_failures"])
     verdict = enforce_history_rules(verdict, stats["streak"])
     bisect = bisect_verdict(verdict)
