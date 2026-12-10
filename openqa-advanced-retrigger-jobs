@@ -98,7 +98,12 @@ def main(  # ruff: ignore[too-many-parameters]
     *,
     host: Annotated[
         str,
-        typer.Option("--host", "-H", envvar="host", help="openQA host queried over SSH."),
+        typer.Option(
+            "--host",
+            "-H",
+            envvar="host",
+            help="openQA instance queried over SSH and used for the retrigger API requests.",
+        ),
     ] = DEFAULT_HOST,
     failed_since: Annotated[
         str | None,
