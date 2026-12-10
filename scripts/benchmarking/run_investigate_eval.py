@@ -76,6 +76,7 @@ class JobResult:
     duration_sec: float
     summary: str
     error: str | None
+    comment: str = ""
 
 
 @dataclass(frozen=True)
@@ -108,11 +109,16 @@ def _unquoted_lines(region: str) -> str:
     return "\n".join(kept)
 
 
-def parse_verdict_output(stdout: str) -> tuple[str | None, str]:
-    """Return the class that the header and the classification lines agree on, or None if they disagree or name none."""
+def parse_verdict_output(stdout: str) -> tuple[str | None, str, str]:
+    """Return the agreed class, the summary text and the complete comment.
+
+    The comment is kept even when the class is unknown, because the class is not what the
+    comparison judges; the summary stays the text a caller reads for the verdict.
+    """
     marker = COMMENT_MARKER_RE.search(stdout)
     if not marker:
-        return None, ""
+        return None, "", ""
+    comment = stdout[marker.start() :].strip()
     header = HEADER_RE.search(stdout)
     labels = {
         match.group(1).lower() for match in CLASSIFICATION_LINE_RE.finditer(_unquoted_lines(stdout[marker.end() :]))
@@ -120,18 +126,18 @@ def parse_verdict_output(stdout: str) -> tuple[str | None, str]:
     if header:
         labels.add(header.group(1).lower())
     if len(labels) != 1:
-        return None, ""
+        return None, "", comment
     (label,) = labels
     start = header.end() if header else marker.end()
-    return LABEL_TO_CLASS[label], stdout[start:].strip()
+    return LABEL_TO_CLASS[label], stdout[start:].strip(), comment
 
 
 def _elapsed(start: float) -> float:
     return round(time.monotonic() - start, 2)
 
 
-def investigate_job(job_id: int, settings: InvestigateSettings) -> tuple[str | None, str, float, str | None]:
-    """Run openqa-llm-investigate for one job; return (verdict, summary, duration_sec, error)."""
+def investigate_job(job_id: int, settings: InvestigateSettings) -> tuple[str | None, str, str, float, str | None]:
+    """Run openqa-llm-investigate for one job; return (verdict, summary, comment, duration_sec, error)."""
     cmd = [
         settings.script_path,
         OPENQA_TEST_URL.format(job_id=job_id),
@@ -157,20 +163,38 @@ def investigate_job(job_id: int, settings: InvestigateSettings) -> tuple[str | N
         )
     except subprocess.TimeoutExpired:
         message = f"timed out after {settings.job_timeout_sec}s"
-        return None, "", _elapsed(start), message
+        return None, "", "", _elapsed(start), message
     except OSError as err:
         message = f"execution failed: {err}"
-        return None, "", _elapsed(start), message
+        return None, "", "", _elapsed(start), message
 
     duration = _elapsed(start)
     if proc.returncode != 0:
         last_line = (proc.stderr.strip().splitlines() or ["no stderr"])[-1]
-        return None, "", duration, f"exit code {proc.returncode}: {last_line}"
+        return None, "", "", duration, f"exit code {proc.returncode}: {last_line}"
 
-    verdict, summary = parse_verdict_output(proc.stdout)
-    if verdict is None:
-        return None, "", duration, "no classification in output"
-    return verdict, summary, duration, None
+    verdict, summary, comment = parse_verdict_output(proc.stdout)
+    if not comment:
+        return None, "", "", duration, "no investigation summary in output"
+    return verdict, summary, comment, duration, None
+
+
+def tool_revision(script_path: str) -> str:
+    """Return the tool checkout's short commit, or an empty string when it is not a plain checkout.
+
+    Read from the git files instead of running git, so recording a job never spawns a process.
+    """
+    git_dir = Path(script_path).parent / ".git"
+    try:
+        head = (git_dir / "HEAD").read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+    if not head.startswith("ref:"):
+        return head[:7]
+    try:
+        return (git_dir / head.split(" ", 1)[1].strip()).read_text(encoding="utf-8").strip()[:7]
+    except OSError:
+        return ""
 
 
 def load_dataset(path: str) -> list[dict[str, Any]]:
@@ -210,7 +234,7 @@ def load_existing_results(path: str | Path) -> list[JobResult]:
         return []
     try:
         payload = json.loads(target.read_text(encoding="utf-8"))
-        return [JobResult(**job) for job in payload["jobs"]]
+        return [JobResult(**{"comment": "", **job}) for job in payload["jobs"]]
     except (OSError, ValueError, KeyError, TypeError) as err:
         message = f"cannot resume from {target}: {err}"
         raise ValueError(message) from err
@@ -235,7 +259,7 @@ def run_dataset(
         ground_truth = entry["ground_truth"]
         baseline = entry.get("baseline_verdict", entry.get("llm_verdict"))
         logger.info("[%d/%d] Investigating job %d...", idx, total, job_id)
-        verdict, summary, duration, error = investigate_job(job_id, settings)
+        verdict, summary, comment, duration, error = investigate_job(job_id, settings)
         result = JobResult(
             job_id=job_id,
             test_name=entry.get("test_name", ""),
@@ -247,6 +271,7 @@ def run_dataset(
             duration_sec=duration,
             summary=summary,
             error=error,
+            comment=comment,
         )
         results.append(result)
         if on_result is not None:
@@ -303,6 +328,7 @@ def build_payload(args: argparse.Namespace, results: dict[int, JobResult]) -> di
             "llm_url": args.llm_url,
             "llm_model": args.llm_model,
             "script_path": args.script_path,
+            "tool_revision": tool_revision(args.script_path),
             "llm_timeout": args.llm_timeout,
             "retries": args.retries,
             "job_timeout": args.job_timeout,

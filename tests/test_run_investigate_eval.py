@@ -38,6 +38,13 @@ SCRIPT = "/opt/openqa-llm-investigate"
 LLM_URL = "http://localhost:8082/v1/chat/completions"
 LLM_MODEL = "gemma-4-26B-A4B-it"
 SETTINGS = InvestigateSettings(SCRIPT, LLM_URL, LLM_MODEL)
+
+
+def investigate_calls(mock_run: Any) -> list[list[str]]:
+    """Return only the tool invocations, ignoring the git call that records the tool revision."""
+    return [call.args[0] for call in mock_run.call_args_list if call.args[0][0] == SCRIPT]
+
+
 JOB_RESULT = {
     "job_id": 6315020,
     "test_name": "jeos-selinux@aarch64-HD20G",
@@ -223,37 +230,67 @@ class TestParseVerdictOutput(unittest.TestCase):
         ]
         for case in cases:
             with self.subTest(desc=case["desc"]):
-                verdict, _summary = parse_verdict_output(case["stdout"])
+                verdict, _summary, _comment = parse_verdict_output(case["stdout"])
                 assert verdict == case["expected"]
 
     @staticmethod
     def test_summary_is_the_comment_text_after_the_header() -> None:
-        verdict, summary = parse_verdict_output("preamble\n" + HEADER.format(label="Product bug"))
+        verdict, summary, _comment = parse_verdict_output("preamble\n" + HEADER.format(label="Product bug"))
         assert verdict == "product"
         assert summary == "* **console/boot:** failed\n\nAn explanation."
         assert "LLM Investigation summary" not in summary
 
     @staticmethod
     def test_summary_for_upstream_layout_is_the_comment_text_after_the_marker() -> None:
-        verdict, summary = parse_verdict_output(UPSTREAM_COMMENT.format(label="Infrastructure problem"))
+        verdict, summary, comment = parse_verdict_output(UPSTREAM_COMMENT.format(label="Infrastructure problem"))
         assert verdict == "infra"
         assert (
             summary == "* **console/boot:** failed\n\nAn explanation.\n\n"
             "Classification: Infrastructure problem\nBISECT: NO\nRestart: NO"
         )
+        assert comment.startswith("**LLM Investigation summary:**")
+
+    @staticmethod
+    def test_comment_survives_disagreeing_classification_lines() -> None:
+        stdout = (
+            "**LLM Investigation summary:**\n\n* **boot:** failed\n\n"
+            "Classification: Product bug\nClassification: Test issue"
+        )
+        verdict, summary, comment = parse_verdict_output(stdout)
+        assert verdict is None
+        assert not summary
+        assert "Classification: Test issue" in comment
+
+    @staticmethod
+    def test_comment_survives_a_missing_classification_line() -> None:
+        stdout = "**LLM Investigation summary:**\n\n* **boot:** failed\n\nNo class named."
+        verdict, summary, comment = parse_verdict_output(stdout)
+        assert verdict is None
+        assert not summary
+        assert comment == stdout
 
 
 class TestInvestigateJob(unittest.TestCase):
     """One job runs the tool with the expected arguments and failures become errors."""
 
     @staticmethod
-    def test_success_returns_verdict_summary_and_duration() -> None:
+    def test_success_returns_verdict_summary_comment_and_duration() -> None:
         with patch("subprocess.run", return_value=completed(stdout=HEADER.format(label="Infrastructure problem"))):
-            verdict, summary, duration, error = investigate_job(123, SETTINGS)
+            verdict, summary, comment, duration, error = investigate_job(123, SETTINGS)
         assert verdict == "infra"
         assert "console/boot" in summary
+        assert comment.startswith("**LLM Investigation summary:**")
         assert duration >= 0.0
         assert error is None
+
+    @staticmethod
+    def test_unparsed_class_is_an_answer_not_an_error() -> None:
+        stdout = "**LLM Investigation summary:**\n\n* **boot:** failed\n\nNo class named."
+        with patch("subprocess.run", return_value=completed(stdout=stdout)):
+            verdict, _summary, comment, _duration, error = investigate_job(123, SETTINGS)
+        assert verdict is None
+        assert error is None
+        assert comment == stdout
 
     @staticmethod
     def test_command_uses_dry_force_and_tests_url() -> None:
@@ -308,7 +345,7 @@ class TestInvestigateJob(unittest.TestCase):
                 "desc": "zero exit without classification is an error",
                 "side_effect": None,
                 "return_value": completed(stdout="nothing useful"),
-                "error_contains": "no classification",
+                "error_contains": "no investigation summary",
             },
         ]
         settings = InvestigateSettings(SCRIPT, LLM_URL, LLM_MODEL, job_timeout_sec=5)
@@ -318,7 +355,7 @@ class TestInvestigateJob(unittest.TestCase):
                     mock_run.reset_mock(side_effect=True, return_value=True)
                     mock_run.side_effect = case["side_effect"]
                     mock_run.return_value = case["return_value"]
-                    verdict, summary, _duration, error = investigate_job(123, settings)
+                    verdict, summary, _comment, _duration, error = investigate_job(123, settings)
                     assert verdict is None
                     assert not summary
                     assert error is not None
@@ -637,12 +674,13 @@ class TestMain(unittest.TestCase):
                 payload = json.load(f)
 
         assert rc == 0
-        assert mock_run.call_count == 1
+        assert len(investigate_calls(mock_run)) == 1
         assert payload["summary"]["total_jobs"] == 1
         assert payload["jobs"][0]["job_id"] == 1
         assert payload["metadata"]["llm_model"] == LLM_MODEL
         assert payload["metadata"]["llm_timeout"] == 600
         assert payload["metadata"]["retries"] == 1
+        assert "tool_revision" in payload["metadata"]
 
     def test_overcommitted_llm_budget_warns(self) -> None:
         entries = [{"job_id": 1, "ground_truth": "product"}]
@@ -739,7 +777,7 @@ class TestMain(unittest.TestCase):
                 payload = json.load(handle)
 
         assert rc == 0
-        assert [call.args[0][1][-1] for call in mock_run.call_args_list] == ["3", "4"]
+        assert [call[1][-1] for call in investigate_calls(mock_run)] == ["3", "4"]
         assert [job["job_id"] for job in payload["jobs"]] == [3, 4]
         assert payload["summary"]["total_jobs"] == 2
 
@@ -836,8 +874,8 @@ class TestMain(unittest.TestCase):
                 payload = json.load(handle)
 
         assert rc == 0
-        assert mock_run.call_count == 1
-        assert [call.args[0][1][-1] for call in mock_run.call_args_list] == ["2"]
+        assert len(investigate_calls(mock_run)) == 1
+        assert [call[1][-1] for call in investigate_calls(mock_run)] == ["2"]
         assert [job["job_id"] for job in payload["jobs"]] == [1, 2]
         assert payload["summary"]["total_jobs"] == 2
         assert payload["metadata"]["llm_model"] == LLM_MODEL
@@ -866,7 +904,7 @@ class TestMain(unittest.TestCase):
                 ])
             content = Path(output).read_text(encoding="utf-8")
         assert rc == 1
-        assert mock_run.call_count == 0
+        assert not investigate_calls(mock_run)
         assert '{"jobs": [{"job_id": 1' in content
 
     @staticmethod
@@ -957,7 +995,7 @@ class TestMain(unittest.TestCase):
 
         assert first == 0
         assert second == 0
-        assert mock_run.call_count == 4
+        assert len(investigate_calls(mock_run)) == 4
         assert [job["job_id"] for job in payload["jobs"]] == [1, 2, 3, 4]
         assert payload["summary"]["total_jobs"] == 4
 
