@@ -19,12 +19,13 @@ def test_build_prompt_notes_test_commits_left_out_while_the_analysis_fits() -> N
     with_commits, _ = llm_investigate._build_prompt(job, analysis, stats, _OPTS)
     without_commits, _ = llm_investigate._build_prompt(job, analysis, {"investigation_info": ""}, _OPTS)
     halfway = (len(with_commits) + len(without_commits)) // 2
-    tokens = llm_investigate.RESPONSE_RESERVE_TOKENS + math.ceil(halfway / llm_investigate.CHARS_PER_TOKEN)
+    input_tokens = math.ceil(halfway / llm_investigate.CHARS_PER_TOKEN)
+    tokens = llm_investigate.RESPONSE_RESERVE_TOKENS + input_tokens
 
     _, notes = llm_investigate._build_prompt(job, analysis, stats, dataclasses.replace(_OPTS, context_tokens=tokens))
 
     assert notes == [
-        f"The test commits since the last good job were left out of the prompt to fit {tokens} tokens.",
+        f"The test commits since the last good job were left out of the prompt to fit {input_tokens} input tokens.",
         "The failure analysis was cut to its first 2 lines; the LLM did not see its end.",
     ]
 

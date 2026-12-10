@@ -906,6 +906,48 @@ _COMMITS_SECTION = (
 )
 
 
+def test_fit_context_drops_the_investigation_diff_when_it_leaves_no_room() -> None:
+    names = {name for _, name, _, _ in string.Formatter().parse(llm_investigate.INTRO_TEMPLATE) if name}
+    fields = dict.fromkeys(names, "") | {"investigation_section": "x" * 100000, "analysis": "a\n" * 2000}
+    opts = llm_investigate.Options("u", "m", None, 1, 100, 500, 100, 20, context_tokens=4096)
+
+    fitted = llm_investigate._fit_context(fields, opts)
+
+    assert not fitted["investigation_section"]
+    assert "input token budget reached" in fitted["analysis"]
+
+
+def test_fit_context_caps_an_oversized_prompt_extension() -> None:
+    names = {name for _, name, _, _ in string.Formatter().parse(llm_investigate.INTRO_TEMPLATE) if name}
+    fields = dict.fromkeys(names, "") | {"prompt_extension_text": "x" * 10000, "analysis": "short\n"}
+    opts = llm_investigate.Options("u", "m", None, 1, 100, 500, 100, 20, context_tokens=4096)
+
+    fitted = llm_investigate._fit_context(fields, opts)
+
+    assert len(fitted["prompt_extension_text"]) < 10000
+    assert "prompt extension truncated" in fitted["prompt_extension_text"]
+
+
+def test_cut_notes_mention_dropped_optional_sections() -> None:
+    opts = llm_investigate.Options("u", "m", None, 1, 100, 500, 100, 20, context_tokens=4096)
+    fields = {
+        "commits_section": "commits",
+        "investigation_section": "diff",
+        "prompt_extension_text": "extension",
+        "analysis": "analysis",
+        "truncated": "",
+    }
+    fitted = fields | {"commits_section": "", "investigation_section": "", "prompt_extension_text": ""}
+
+    notes = llm_investigate._cut_notes(fields, fitted, opts)
+
+    assert notes == [
+        "The test commits since the last good job were left out of the prompt to fit 2048 input tokens.",
+        "The investigation diff to the last good job was left out of the prompt to fit 2048 input tokens.",
+        "The per-test prompt extension was cut to fit 2048 input tokens.",
+    ]
+
+
 def test_investigate_prompt_shows_test_commits_since_last_good(mocker: MockerFixture) -> None:
     mocker.patch("llm_investigate.post_comment")
     mocker.patch("llm_investigate.typer.echo")
@@ -934,8 +976,8 @@ def test_investigate_context_tokens_keep_small_test_commits_and_cut_the_analysis
     llm_investigate.investigate("123", log_lines=100000, context_tokens=4096)
 
     prompt = _prompt_sent(client)
-    assert f"{_COMMITS_SECTION}Failure analysis (context window of 100 lines, truncated to fit 4096" in prompt
-    assert "--context-tokens budget reached" in prompt
+    assert f"{_COMMITS_SECTION}Failure analysis (context window of 100 lines, truncated to fit 2048" in prompt
+    assert "input token budget reached" in prompt
     assert len(prompt) <= (4096 - llm_investigate.RESPONSE_RESERVE_TOKENS) * llm_investigate.CHARS_PER_TOKEN
 
 
@@ -950,9 +992,9 @@ def test_investigate_context_tokens_drop_large_test_commits_before_the_analysis(
 
     llm_investigate.investigate("123", log_lines=100000, context_tokens=4096)
 
-    mock_log.info.assert_any_call("Test commits left out to fit --context-tokens=%d", 4096)
+    mock_log.info.assert_any_call("Test commits left out to fit %d input tokens", 2048)
     assert "Test commits since" not in _prompt_sent(client)
-    assert "--context-tokens budget reached" in _prompt_sent(client)
+    assert "input token budget reached" in _prompt_sent(client)
 
 
 def test_fit_context_drops_test_commits_only_when_the_analysis_needs_their_room() -> None:
@@ -960,7 +1002,7 @@ def test_fit_context_drops_test_commits_only_when_the_analysis_needs_their_room(
     commits = "Test commits since the last good job:\n" + "x" * 30 + "\n\n"
     fields = dict.fromkeys(names, "") | {"commits_section": commits, "analysis": "a\n" * 2000}
     opts = llm_investigate.Options("u", "m", None, 1, 100, 500, 100, 20, context_tokens=0)
-    note = llm_investigate.CONTEXT_TRUNCATED_NOTE.format(context_tokens=0)
+    note = llm_investigate.CONTEXT_TRUNCATED_NOTE.format(input_tokens=0)
     overhead = len(llm_investigate.INTRO_TEMPLATE.format(**fields | {"analysis": "", "truncated": note}))
     room = overhead + llm_investigate.OMISSION_NOTE_CHARS + len(commits) // 2
     tokens = llm_investigate.RESPONSE_RESERVE_TOKENS + int(-(-room // llm_investigate.CHARS_PER_TOKEN))
@@ -970,7 +1012,7 @@ def test_fit_context_drops_test_commits_only_when_the_analysis_needs_their_room(
     short = llm_investigate._fit_context(fields | {"analysis": "a\n"}, dataclasses.replace(opts, context_tokens=tokens))
 
     assert not fitted["commits_section"]
-    assert "--context-tokens budget reached" in fitted["analysis"]
+    assert "input token budget reached" in fitted["analysis"]
     assert short["commits_section"] == commits
 
 
@@ -1055,15 +1097,15 @@ _ANALYSIS_CUT = "The failure analysis was cut to {}; the LLM did not see its end
 @pytest.mark.parametrize(
     ("options", "test_log", "notes"),
     [
-        ({"log_lines": 100000}, None, []),
+        ({"log_lines": 100000, "context_tokens": 65536}, None, []),
         ({"log_lines": 3}, None, [_ANALYSIS_CUT.format("its first 3 lines")]),
-        ({"log_lines": 5000, "context_tokens": 4096}, None, [_ANALYSIS_CUT.format("fit 4096 tokens")]),
+        ({"log_lines": 5000, "context_tokens": 4096}, None, [_ANALYSIS_CUT.format("fit 2048 input tokens")]),
         (
             {"log_lines": 100000, "context_tokens": 4096},
             "".join(f"{i:07x} Fix isosize {'x' * 60}\n tests/installation/isosize.pm | 1 +\n" for i in range(10)),
             [
-                "The test commits since the last good job were left out of the prompt to fit 4096 tokens.",
-                _ANALYSIS_CUT.format("fit 4096 tokens"),
+                "The test commits since the last good job were left out of the prompt to fit 2048 input tokens.",
+                _ANALYSIS_CUT.format("fit 2048 input tokens"),
             ],
         ),
     ],
@@ -1104,10 +1146,49 @@ def test_investigate_context_tokens_caps_prompt(mocker: MockerFixture) -> None:
     llm_investigate.investigate("123", log_lines=100000, context_tokens=4096)
 
     prompt = _prompt_sent(client)
-    assert "--context-tokens budget reached" in prompt
-    assert "truncated to fit 4096 tokens" in prompt
+    assert "input token budget reached" in prompt
+    assert "truncated to fit 2048 input tokens" in prompt
     assert "line00000" in prompt
     assert len(prompt) <= (4096 - llm_investigate.RESPONSE_RESERVE_TOKENS) * llm_investigate.CHARS_PER_TOKEN
+
+
+def test_investigate_default_input_budget_caps_prompt(mocker: MockerFixture) -> None:
+    mocker.patch("llm_investigate.post_comment")
+    mocker.patch("llm_investigate.typer.echo")
+    mocker.patch("llm_investigate.analyze_job", return_value=_LONG_ANALYSIS)
+    client = setup_mock_client(mocker)
+
+    llm_investigate.investigate("123", log_lines=100000)
+
+    prompt = _prompt_sent(client)
+    assert "input token budget reached" in prompt
+    assert f"truncated to fit {llm_investigate.DEFAULT_INPUT_TOKENS} input tokens" in prompt
+    assert len(prompt) <= llm_investigate.DEFAULT_INPUT_TOKENS * llm_investigate.CHARS_PER_TOKEN
+
+
+def test_cap_line_lengths_shortens_only_long_lines() -> None:
+    text = "short\n" + "x" * 10 + "\n"
+
+    capped, cut = llm_investigate._cap_line_lengths(text, 5)
+
+    assert cut
+    assert capped == "short\nxxxxx [...]\n"
+    assert not llm_investigate._cap_line_lengths("short\n", 5)[1]
+
+
+def test_investigate_caps_long_analysis_lines(mocker: MockerFixture) -> None:
+    mock_post = mocker.patch("llm_investigate.post_comment")
+    mocker.patch("llm_investigate.typer.echo")
+    mocker.patch("llm_investigate.analyze_job", return_value="x" * 100000 + "\n")
+    client = setup_mock_client(mocker)
+
+    llm_investigate.investigate("123")
+
+    prompt = _prompt_sent(client)
+    assert f"{'x' * llm_investigate.ANALYSIS_LINE_MAX_CHARS} [...]" in prompt
+    assert "x" * (llm_investigate.ANALYSIS_LINE_MAX_CHARS + 1) not in prompt
+    note = f"Long lines of the failure analysis were shortened to {llm_investigate.ANALYSIS_LINE_MAX_CHARS} characters."
+    assert note in mock_post.call_args[0][2]
 
 
 def test_investigate_context_tokens_keeps_short_analysis(mocker: MockerFixture) -> None:
@@ -1130,7 +1211,7 @@ def test_investigate_context_tokens_too_small_exits(mocker: MockerFixture) -> No
         llm_investigate.investigate("123", context_tokens=2100)
 
     assert exc.value.code == 1
-    assert "--context-tokens=%d" in mock_log.error.call_args[0][0]
+    assert "input tokens leave no room" in mock_log.error.call_args[0][0]
     client.post.assert_not_called()
 
 
@@ -1181,6 +1262,98 @@ def test_investigate_ollama_payload_without_context_tokens(mocker: MockerFixture
     llm_investigate.investigate("123", llm_url="http://h/api/chat/")
 
     assert _payload_sent(client)["options"] == {"temperature": pytest.approx(0.3)}
+
+
+def test_context_size_error_parses_the_reported_counts() -> None:
+    response = httpx.Response(
+        400,
+        request=httpx.Request("POST", "http://llm"),
+        json={"error": {"n_prompt_tokens": 90000, "n_ctx": 65536}},
+    )
+
+    error = llm_investigate._context_size_error(response)
+
+    assert error is not None
+    assert (error.n_ctx, error.n_prompt_tokens) == (65536, 90000)
+
+
+def test_context_size_error_ignores_other_responses() -> None:
+    request = httpx.Request("POST", "http://llm")
+
+    assert llm_investigate._context_size_error(httpx.Response(500, request=request)) is None
+    assert llm_investigate._context_size_error(httpx.Response(400, request=request, content=b"not json")) is None
+    assert llm_investigate._context_size_error(httpx.Response(400, request=request, json={"error": "nope"})) is None
+    assert llm_investigate._context_size_error(httpx.Response(400, request=request, json={"error": {}})) is None
+
+
+def test_investigate_retries_with_a_smaller_prompt_after_context_error(mocker: MockerFixture) -> None:
+    mock_log = mocker.patch("llm_investigate.log")
+    mocker.patch("llm_investigate.post_comment")
+    mocker.patch("llm_investigate.typer.echo")
+    mocker.patch("llm_investigate.analyze_job", return_value=_LONG_ANALYSIS)
+    client = setup_mock_client(mocker)
+    normal_post = client.post.side_effect
+    prompts = []
+
+    def post(url: str, json: dict[str, Any], *args: Any, **kwargs: Any) -> Any:
+        prompts.append(json["messages"][0]["content"])
+        if len(prompts) == 1:
+            return httpx.Response(
+                400,
+                request=httpx.Request("POST", url),
+                json={"error": {"n_prompt_tokens": 90000, "n_ctx": 65536}},
+            )
+        return normal_post(url, json, *args, **kwargs)
+
+    client.post.side_effect = post
+
+    llm_investigate.investigate("123", log_lines=100000)
+
+    assert client.post.call_count == 4
+    assert len(prompts[1]) < len(prompts[0])
+    assert "input token budget reached" in prompts[1]
+    assert any("retrying with" in ca.args[0] for ca in mock_log.warning.call_args_list)
+
+
+def test_investigate_exits_when_the_context_error_persists_after_a_retry(mocker: MockerFixture) -> None:
+    mock_log = mocker.patch("llm_investigate.log")
+    mocker.patch("llm_investigate.analyze_job", return_value=_LONG_ANALYSIS)
+    client = setup_mock_client(mocker)
+    client.post.side_effect = None
+    client.post.return_value = httpx.Response(
+        400,
+        request=httpx.Request("POST", "http://llm"),
+        json={"error": {"n_prompt_tokens": 90000, "n_ctx": 65536}},
+    )
+
+    with pytest.raises(SystemExit) as exc:
+        llm_investigate.investigate("123", log_lines=100000)
+
+    assert exc.value.code == 1
+    assert client.post.call_count == 2
+    assert "still rejects the retried prompt" in mock_log.exception.call_args[0][0]
+
+
+def test_investigate_exits_when_the_context_cannot_hold_the_prompt(mocker: MockerFixture) -> None:
+    mock_log = mocker.patch("llm_investigate.log")
+    mocker.patch("llm_investigate.analyze_job", return_value="short\n")
+    client = setup_mock_client(mocker)
+
+    def post(url: str, **_kwargs: Any) -> httpx.Response:
+        return httpx.Response(
+            400,
+            request=httpx.Request("POST", url),
+            json={"error": {"n_prompt_tokens": 4096, "n_ctx": 2048}},
+        )
+
+    client.post.side_effect = post
+
+    with pytest.raises(SystemExit) as exc:
+        llm_investigate.investigate("123")
+
+    assert exc.value.code == 1
+    assert "cannot hold the prompt" in mock_log.exception.call_args[0][0]
+    client.post.assert_called_once()
 
 
 def test_investigate_unexpected_response_shape_exits(mocker: MockerFixture) -> None:

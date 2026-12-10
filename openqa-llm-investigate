@@ -17,7 +17,7 @@ from enum import StrEnum
 from http import HTTPStatus
 from operator import itemgetter
 from pathlib import Path
-from typing import Annotated, Any
+from typing import TYPE_CHECKING, Annotated, Any
 from urllib.parse import urlparse, urlunparse
 
 import httpx
@@ -32,6 +32,9 @@ from openqa_llm_investigate.history import fetch_rows, is_reviewed, unreviewed_r
 from openqa_llm_investigate.http import AnalyzerError, NoFailedModulesError, OpenQA
 from openqa_llm_investigate.text import redact
 from openqa_llm_investigate.verdict import BISECT_RE, bisect_verdict, enforce_history_rules, restart_verdict
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 USER_AGENT = "openqa-llm-investigate (https://github.com/os-autoinst/os-autoinst-scripts)"
 DEFAULT_OPENQA_TIMEOUT: float = 90.0
@@ -115,11 +118,15 @@ NEW_SCENARIO_DAYS = 14
 OLD_SCENARIO_DAYS = 60
 
 TRUNCATED_NOTE = ", truncated to the first {log_lines} lines; do not guess about the omitted tail"
-CONTEXT_TRUNCATED_NOTE = ", truncated to fit {context_tokens} tokens; do not guess about the omitted tail"
+CONTEXT_TRUNCATED_NOTE = ", truncated to fit {input_tokens} input tokens; do not guess about the omitted tail"
 CHARS_PER_TOKEN = 1.9  # below the median of real prompts (2.28 with Gemma 4) so that nearly every cut prompt fits
 RESPONSE_RESERVE_TOKENS = 2048  # covers the three replies and the two follow-up questions
+# a conservative default for models whose usable context is not configured
+DEFAULT_INPUT_TOKENS = 32768
+ANALYSIS_LINE_MAX_CHARS = 500  # a single log or xfstests line must not crowd out the rest of the analysis
 OMISSION_NOTE_CHARS = 100
 COMMITS_MAX_SHARE = 0.1  # of the prompt characters; larger test commits are dropped before the analysis is cut
+PROMPT_EXTENSION_MAX_SHARE = 0.1  # of the prompt characters; a larger test-specific extension is cut
 TEMPERATURE = 0.3
 _PLACEHOLDER_REASON_RE = re.compile(r"\s*[\u2014-]\s*<?(?:your own )?(?:short )?reason>?\.?\s*$", re.IGNORECASE)
 
@@ -133,6 +140,17 @@ class TransientHTTPError(Exception):
         """Initialize the exception with the HTTP response."""
         super().__init__(f"HTTP {response.status_code}")
         self.response = response
+
+
+class ContextSizeError(Exception):
+    """Exception raised when the LLM rejects a prompt that exceeds its context."""
+
+    def __init__(self, response: httpx.Response, n_ctx: int, n_prompt_tokens: int) -> None:
+        """Initialize the exception with the response and the reported token counts."""
+        super().__init__(f"prompt of {n_prompt_tokens} tokens exceeds context of {n_ctx} tokens")
+        self.response = response
+        self.n_ctx = n_ctx
+        self.n_prompt_tokens = n_prompt_tokens
 
 
 class RetryTransport(httpx.HTTPTransport):
@@ -259,6 +277,28 @@ class Options:
     print_prompt: bool = False
     job_id: str = ""
     exclude_group_regex: str = DEFAULT_EXCLUDE_GROUP_REGEX
+
+
+@dataclass
+class _Prompt:
+    """The first prompt of an investigation and the notes on what was cut to fit it."""
+
+    text: str
+    cut_notes: list[str]
+
+
+def _input_tokens(opts: Options) -> int:
+    """Return the token budget for the first prompt, keeping room for the replies when a model context is set."""
+    return opts.context_tokens - RESPONSE_RESERVE_TOKENS if opts.context_tokens else DEFAULT_INPUT_TOKENS
+
+
+def _retry_input_tokens(error: ContextSizeError, prompt: str) -> int | None:
+    """Return a smaller input budget scaled by the rejection, or None when not even a prompt plus replies fit."""
+    usable = error.n_ctx - RESPONSE_RESERVE_TOKENS
+    if usable <= 0:
+        return None
+    prompt_tokens = max(1, int(len(prompt) / CHARS_PER_TOKEN))
+    return max(1, int(prompt_tokens * usable / error.n_prompt_tokens))
 
 
 def fetch_json(
@@ -396,6 +436,37 @@ def _vertex_request(client: httpx.Client, token: str | None, model: str = "") ->
     return url, token or _google_access_token(client)
 
 
+def _context_size_error(response: httpx.Response) -> ContextSizeError | None:
+    """Return the context-size error for a rejected prompt, or None for another response."""
+    if response.status_code != HTTPStatus.BAD_REQUEST:
+        return None
+    try:
+        body = response.json()
+    except ValueError:
+        return None
+    error = body.get("error", body) if isinstance(body, dict) else None
+    if not isinstance(error, dict):
+        return None
+    n_ctx, n_prompt_tokens = error.get("n_ctx"), error.get("n_prompt_tokens")
+    if isinstance(n_ctx, int) and isinstance(n_prompt_tokens, int) and n_prompt_tokens > n_ctx:
+        return ContextSizeError(response, n_ctx, n_prompt_tokens)
+    return None
+
+
+def _raise_for_context_error(response: httpx.Response) -> None:
+    """Raise the context-size error of a rejected prompt so the caller can retry with a smaller one."""
+    if (error := _context_size_error(response)) is not None:
+        raise error
+
+
+def _response_text(response: httpx.Response, kind: LlmApi, opts: Options) -> str:
+    """Return the chat reply from an OpenAI-style, Ollama or Claude response."""
+    res_json = response.json()
+    if _is_claude(opts):
+        return res_json["content"][0]["text"]
+    return res_json["message"]["content"] if kind == LlmApi.OLLAMA else res_json["choices"][0]["message"]["content"]
+
+
 def _call_llm_api(client: httpx.Client, opts: Options, messages: list[dict[str, str]], temperature: float) -> str:
     llm_url, llm_model, llm_token, timeout = opts.llm_url, opts.llm_model, opts.llm_token, opts.llm_timeout
     kind = _api_kind(opts)
@@ -407,11 +478,9 @@ def _call_llm_api(client: httpx.Client, opts: Options, messages: list[dict[str, 
     )
     try:
         res = client.post(llm_url, json=_llm_payload(opts, messages, temperature), headers=headers, timeout=timeout)
+        _raise_for_context_error(res)
         res.raise_for_status()
-        res_json = res.json()
-        if _is_claude(opts):
-            return res_json["content"][0]["text"]
-        return res_json["message"]["content"] if kind == LlmApi.OLLAMA else res_json["choices"][0]["message"]["content"]
+        return _response_text(res, kind, opts)
     except (KeyError, IndexError, TypeError):
         log.exception("LLM API %s (%s) sent no usable %s chat response", llm_url, llm_model, kind)
         sys.exit(1)
@@ -425,6 +494,8 @@ def _call_llm_api(client: httpx.Client, opts: Options, messages: list[dict[str, 
     except httpx.HTTPStatusError as e:
         log.exception("LLM API %s (%s) status %d: %s", llm_url, llm_model, e.response.status_code, e.response.text)
         sys.exit(1)
+    except ContextSizeError:
+        raise
     except Exception:
         log.exception("LLM API %s (%s) failed", llm_url, llm_model)
         sys.exit(1)
@@ -462,6 +533,15 @@ def _analyze(oqa: OpenQA, job_id: str, job: dict[str, Any], opts: Options) -> st
         sys.exit(1)
 
 
+def _cap_line_lengths(text: str, max_chars: int) -> tuple[str, bool]:
+    """Shorten lines of `text` to `max_chars` so one huge line cannot remove the rest of the analysis."""
+    lines = text.splitlines()
+    capped = [ln if len(ln) <= max_chars else f"{ln[:max_chars]} [...]" for ln in lines]
+    if capped == lines:
+        return text, False
+    return "\n".join(capped) + ("\n" if text.endswith("\n") else ""), True
+
+
 def _cap_lines(text: str, max_lines: int) -> tuple[str, bool]:
     """Keep the first `max_lines` lines of `text` behind an omission note; return it and whether it was cut."""
     lines = text.splitlines()
@@ -480,36 +560,67 @@ def _cap_chars(text: str, max_chars: int) -> str:
             break
         kept.append(ln)
         used += len(ln) + 1
-    note = f"[... {len(lines) - len(kept)} lines omitted: --context-tokens budget reached ...]"
+    note = f"[... {len(lines) - len(kept)} lines omitted: input token budget reached ...]"
     return "\n".join([*kept, note]) + "\n"
 
 
-def _fit_context(fields: dict[str, Any], opts: Options) -> dict[str, Any]:
-    """Cut the analysis so the rendered prompt plus a response reserve fits `--context-tokens` (estimated).
-
-    Test commits are dropped before the analysis is cut when they are longer than `COMMITS_MAX_SHARE` of the
-    prompt, or than the room they leave for the analysis.
-    """
-    note = CONTEXT_TRUNCATED_NOTE.format(context_tokens=opts.context_tokens)
-    chars = int((opts.context_tokens - RESPONSE_RESERVE_TOKENS) * CHARS_PER_TOKEN)
+def _prompt_budget(fields: dict[str, Any], note: str, chars: int) -> int:
+    """Return the room left for the analysis after rendering the prompt without it."""
     overhead = len(INTRO_TEMPLATE.format(**fields | {"analysis": "", "truncated": note}))
-    budget = chars - overhead - OMISSION_NOTE_CHARS
+    return chars - overhead - OMISSION_NOTE_CHARS
+
+
+def _cap_prompt_extension(fields: dict[str, Any], chars: int, input_tokens: int) -> dict[str, Any]:
+    """Cut an oversized per-test extension so it cannot crowd out the failure analysis."""
+    extension = fields["prompt_extension_text"]
+    max_chars = int(PROMPT_EXTENSION_MAX_SHARE * chars)
+    if len(extension) <= max_chars:
+        return fields
+    log.info("Per-test prompt extension cut to fit %d input tokens", input_tokens)
+    marker = "\n[... prompt extension truncated ...]"
+    return fields | {"prompt_extension_text": extension[: max(0, max_chars - len(marker))] + marker}
+
+
+def _fit_context(fields: dict[str, Any], opts: Options, input_tokens: int | None = None) -> dict[str, Any]:
+    """Fit the rendered prompt plus a response reserve into the input budget (estimated).
+
+    Optional sections are left out before the analysis is cut because the analysis carries the failure itself.
+    """
+    fields = dict(fields)
+    input_tokens = _input_tokens(opts) if input_tokens is None else input_tokens
+    note = CONTEXT_TRUNCATED_NOTE.format(input_tokens=input_tokens)
+    chars = int(input_tokens * CHARS_PER_TOKEN)
+    fields = _cap_prompt_extension(fields, chars, input_tokens)
+    budget = _prompt_budget(fields, note, chars)
     commits = fields["commits_section"]
     too_large = len(commits) > COMMITS_MAX_SHARE * chars or len(commits) > budget
     if commits and too_large and len(fields["analysis"]) > budget:
-        log.info("Test commits left out to fit --context-tokens=%d", opts.context_tokens)
-        return _fit_context(fields | {"commits_section": ""}, opts)
+        log.info("Test commits left out to fit %d input tokens", input_tokens)
+        fields |= {"commits_section": ""}
+        budget = _prompt_budget(fields, note, chars)
+    for key, label in (
+        ("investigation_section", "Investigation diff"),
+        ("prompt_extension_text", "Per-test prompt extension"),
+    ):
+        if budget > 0:
+            break
+        if not fields[key]:
+            continue
+        log.info("%s left out to fit %d input tokens", label, input_tokens)
+        fields |= {key: ""}
+        budget = _prompt_budget(fields, note, chars)
     if budget <= 0:
         log.error(
-            "--context-tokens=%d leaves no room for the analysis after the prompt and %d response tokens; raise it",
-            opts.context_tokens,
+            "%d input tokens leave no room for the analysis after the prompt and %d response tokens;"
+            " raise --context-tokens",
+            input_tokens,
             RESPONSE_RESERVE_TOKENS,
         )
         sys.exit(1)
     if len(fields["analysis"]) <= budget:
         return fields
     log.info(
-        "Failure analysis cut to fit --context-tokens=%d; raise it if the cut-off tail matters", opts.context_tokens
+        "Failure analysis cut to fit %d input tokens; raise --context-tokens if the cut-off tail matters", input_tokens
     )
     cut = _cap_chars(fields["analysis"], budget)
     return fields | {"analysis": cut, "truncated": note}
@@ -521,6 +632,49 @@ def _ask(client: httpx.Client, opts: Options, messages: list[dict[str, str]], qu
     reply = _call_llm_api(client, opts, messages, temperature).strip()
     messages.append({"role": "assistant", "content": reply})
     return reply
+
+
+def _chat(client: httpx.Client, opts: Options, prompt: str, stats: dict[str, Any]) -> tuple[str, str, str]:
+    """Ask the three investigation questions in one growing chat."""
+    messages: list[dict[str, str]] = []
+    lines = _ask(client, opts, messages, prompt, TEMPERATURE)
+    brief = _ask(client, opts, messages, BRIEF_QUESTION, TEMPERATURE)
+    verdict = _ask(client, opts, messages, _verdict_question(stats, opts), 0.0)
+    return lines, brief, verdict
+
+
+def _chat_with_retry(
+    client: httpx.Client,
+    opts: Options,
+    stats: dict[str, Any],
+    prompt: _Prompt,
+    rebuild_prompt: Callable[[int], _Prompt],
+) -> tuple[str, str, str, list[str]]:
+    """Ask the three questions, retrying once with a smaller prompt if the server rejects its context size."""
+    try:
+        lines, brief, verdict = _chat(client, opts, prompt.text, stats)
+    except ContextSizeError as e:
+        retry_tokens = _retry_input_tokens(e, prompt.text)
+        if retry_tokens is None:
+            log.exception(
+                "LLM context of %d tokens cannot hold the prompt and %d response tokens",
+                e.n_ctx,
+                RESPONSE_RESERVE_TOKENS,
+            )
+            sys.exit(1)
+        log.warning(
+            "LLM rejected a %d-token prompt against a %d-token context; retrying with %d input tokens",
+            e.n_prompt_tokens,
+            e.n_ctx,
+            retry_tokens,
+        )
+        prompt = rebuild_prompt(retry_tokens)
+        try:
+            lines, brief, verdict = _chat(client, opts, prompt.text, stats)
+        except ContextSizeError:
+            log.exception("LLM API still rejects the retried prompt")
+            sys.exit(1)
+    return lines, brief, verdict, prompt.cut_notes
 
 
 def _drop_placeholder_reasons(verdict: str) -> str:
@@ -711,12 +865,19 @@ def _submissions(client: httpx.Client, job: dict[str, Any]) -> dict[int, list[st
         return {}
 
 
-def _cut_notes(fields: dict[str, Any], fitted: dict[str, Any], opts: Options) -> list[str]:
-    """Return notes for the reviewer on what the LLM did not see of the failure analysis and test commits."""
-    tokens = f"fit {opts.context_tokens} tokens"
+def _cut_notes(
+    fields: dict[str, Any], fitted: dict[str, Any], opts: Options, input_tokens: int | None = None
+) -> list[str]:
+    """Return notes for the reviewer on what the LLM did not see of the optional prompt sections."""
+    budget = _input_tokens(opts) if input_tokens is None else input_tokens
+    tokens = f"fit {budget} input tokens"
     notes = []
     if fitted["commits_section"] != fields["commits_section"]:
         notes.append(f"The test commits since the last good job were left out of the prompt to {tokens}.")
+    if fitted["investigation_section"] != fields["investigation_section"]:
+        notes.append(f"The investigation diff to the last good job was left out of the prompt to {tokens}.")
+    if fitted["prompt_extension_text"] != fields["prompt_extension_text"]:
+        notes.append(f"The per-test prompt extension was cut to {tokens}.")
     if fitted["analysis"] != fields["analysis"]:
         notes.append(f"The failure analysis was cut to {tokens}; the LLM did not see its end.")
     elif fields["truncated"]:
@@ -724,13 +885,24 @@ def _cut_notes(fields: dict[str, Any], fitted: dict[str, Any], opts: Options) ->
     return notes
 
 
-def _build_prompt(job: dict[str, Any], analysis: str, stats: dict[str, Any], opts: Options) -> tuple[str, list[str]]:
+def _build_prompt(
+    job: dict[str, Any],
+    analysis: str,
+    stats: dict[str, Any],
+    opts: Options,
+    input_tokens: int | None = None,
+) -> tuple[str, list[str]]:
     """Return the first prompt and the notes on what was cut to fit it."""
     settings = job.get("settings", {})
     failed_modules = [m.get("name", "unknown") for m in job.get("testresults", []) if m.get("result") == "failed"]
     extension = str(settings.get("LLM_PROMPT_EXTENSION") or "").strip()
     extension_text = f"\n\nAdditional instructions for this test:\n{extension}" if extension else ""
     commits = commits_section(stats.get("investigation"), job.get("testresults", []), analysis)
+    analysis, long_lines_cut = _cap_line_lengths(analysis, ANALYSIS_LINE_MAX_CHARS)
+    line_notes = []
+    if long_lines_cut:
+        log.info("Long analysis lines cut to %d characters", ANALYSIS_LINE_MAX_CHARS)
+        line_notes = [f"Long lines of the failure analysis were shortened to {ANALYSIS_LINE_MAX_CHARS} characters."]
     analysis, truncated = _cap_lines(analysis, opts.log_lines)
     if truncated:
         log.info("Failure analysis cut to --log-lines=%d; raise it if the cut-off tail matters", opts.log_lines)
@@ -754,8 +926,20 @@ def _build_prompt(job: dict[str, Any], analysis: str, stats: dict[str, Any], opt
         "commits_section": commits,
         "prompt_extension_text": extension_text,
     }
-    fitted = _fit_context(fields, opts) if opts.context_tokens else fields
-    return INTRO_TEMPLATE.format(**fitted), _cut_notes(fields, fitted, opts)
+    fitted = _fit_context(fields, opts, input_tokens)
+    return INTRO_TEMPLATE.format(**fitted), [*line_notes, *_cut_notes(fields, fitted, opts, input_tokens)]
+
+
+def _prompt_builder(
+    job: dict[str, Any], analysis: str, stats: dict[str, Any], opts: Options
+) -> Callable[[int], _Prompt]:
+    """Return a function that rebuilds the first prompt for a smaller input budget."""
+
+    def build(input_tokens: int) -> _Prompt:
+        text, notes = _build_prompt(job, analysis, stats, opts, input_tokens=input_tokens)
+        return _Prompt(text, notes)
+
+    return build
 
 
 def _gather_stats(
@@ -865,10 +1049,10 @@ def _perform_investigation(client: httpx.Client, base_url: str, job_id: str, opt
         prompts = [prompt, BRIEF_QUESTION, _verdict_question(stats, opts)]
         typer.echo("\n\n".join(f"===== Prompt {i}/3 =====\n{p}" for i, p in enumerate(prompts, 1)))
         return
-    messages: list[dict[str, str]] = []
-    lines = _ask(client, opts, messages, prompt, TEMPERATURE)
-    brief = _ask(client, opts, messages, BRIEF_QUESTION, TEMPERATURE)
-    verdict = _ask(client, opts, messages, _verdict_question(stats, opts), 0.0)
+
+    lines, brief, verdict, cut_notes = _chat_with_retry(
+        client, opts, stats, _Prompt(prompt, cut_notes), _prompt_builder(job, analysis, stats, opts)
+    )
     verdict = _enforce_bisect_rule(_drop_placeholder_reasons(verdict), stats["same_module_failures"])
     verdict = enforce_history_rules(verdict, stats["streak"])
     bisect = bisect_verdict(verdict)
@@ -965,8 +1149,8 @@ def investigate(  # ruff: ignore[too-many-arguments, too-many-positional-argumen
             "--context-tokens",
             envvar="LLM_CONTEXT_TOKENS",
             min=0,
-            help="Context size of the model in tokens (0: unlimited); the analysis is cut to fit,"
-            " and sent as num_ctx to Ollama (/api/chat)",
+            help="Context size of the model in tokens (0: cut the prompt to the default input limit and do not set"
+            " num_ctx); the prompt is cut to fit, and the value is sent as num_ctx to Ollama (/api/chat)",
         ),
     ] = 0,
     llm_api: Annotated[
