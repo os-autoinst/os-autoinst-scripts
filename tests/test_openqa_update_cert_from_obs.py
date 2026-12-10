@@ -1,5 +1,5 @@
 # Copyright SUSE LLC
-# ruff: file-ignore[raise-vanilla-class, raise-vanilla-args, raw-string-in-exception, boolean-type-hint-positional-argument, unused-lambda-argument, unused-unpacked-variable]
+# ruff: file-ignore[raise-exception-or-base-exception, raise-exception-with-message, string-literal-in-exception, boolean-annotated-positional-parameter, unused-lambda-parameter, unused-unpacked-variable]
 """Unit tests for openqa-update-cert-from-obs."""
 
 from __future__ import annotations

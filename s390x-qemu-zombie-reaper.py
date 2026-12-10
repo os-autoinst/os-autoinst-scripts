@@ -715,9 +715,9 @@ def parse_hmc_lpars(entries: list[str]) -> dict[str, str]:
 
 
 @app.command()
-def reap(  # ruff: ignore[too-many-arguments]
+def reap(  # ruff: ignore[too-many-parameters]
     *,
-    env_file: Annotated[  # ruff: ignore[unused-function-argument]
+    env_file: Annotated[  # ruff: ignore[unused-function-parameter]
         Path | None,
         typer.Option(
             "--env-file",

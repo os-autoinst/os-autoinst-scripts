@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # Copyright SUSE LLC
-# ruff: file-ignore[boolean-type-hint-positional-argument, boolean-default-value-positional-argument]
+# ruff: file-ignore[boolean-annotated-positional-parameter, boolean-positional-parameter-default]
 """Prepare and submit os-autoinst packages to target projects like openSUSE:Factory."""
 
 from __future__ import annotations
@@ -146,7 +146,7 @@ def get_obs_sr_id(target: str, dst_project: str, package: str, osc_cmd_str: str,
         root = ET.fromstring(res.stdout)  # ruff: ignore[suspicious-xml-element-tree-usage]
         request_ids = [req.get("id", "") for req in root.findall(".//request")]
         return request_ids[0] if request_ids else ""
-    except Exception as e:  # ruff: ignore[blind-except]
+    except Exception as e:  # ruff: ignore[catch-exception-or-base-exception]
         log.warning("get_obs_sr_id failed: %s", e)
     return ""
 
@@ -190,7 +190,7 @@ def get_spec_changes_in_requirements(package: str, project_dir: str) -> str:
     try:
         lines1 = factory_spec.read_text(encoding="utf-8", errors="ignore").splitlines()
         lines2 = project_spec.read_text(encoding="utf-8", errors="ignore").splitlines()
-    except Exception as e:  # ruff: ignore[blind-except]
+    except Exception as e:  # ruff: ignore[catch-exception-or-base-exception]
         log.warning("Failed to compute spec diff: %s", e)
         return ""
 
@@ -211,7 +211,7 @@ def generate_changelog(dir_path: str, package: str, submit_target: str, osc_cmd_
     try:
         res = run_osc_cmd(cmd)
         factory_changes = res.stdout
-    except Exception as e:  # ruff: ignore[blind-except]
+    except Exception as e:  # ruff: ignore[catch-exception-or-base-exception]
         log.warning("Failed to cat factory changes: %s", e)
 
     diff_text = get_spec_changes_in_requirements(package, dir_path)
@@ -423,7 +423,7 @@ class AutoSubmitter:
                     content = response.text
                     if any(state in content for state in wip_states):
                         break
-                except Exception as e:  # ruff: ignore[blind-except]
+                except Exception as e:  # ruff: ignore[catch-exception-or-base-exception]
                     log.warning("Failed to fetch build status: %s", e)
 
                 if attempts <= 0:
@@ -441,7 +441,7 @@ class AutoSubmitter:
                     content = response.text
                     if not any(state in content for state in wip_states):
                         break
-                except Exception as e:  # ruff: ignore[blind-except]
+                except Exception as e:  # ruff: ignore[catch-exception-or-base-exception]
                     log.warning("Failed to fetch build status: %s", e)
 
                 log.info("Waiting while %s is in progress", package)
@@ -454,7 +454,7 @@ class AutoSubmitter:
                 if any(state in content for state in bad_states):
                     log.info("Building %s has failed, skipping submission", package)
                     return False
-            except Exception as e:  # ruff: ignore[blind-except]
+            except Exception as e:  # ruff: ignore[catch-exception-or-base-exception]
                 log.warning("Failed to fetch final build status: %s", e)
 
         return True
@@ -726,7 +726,7 @@ class AutoSubmitter:
             ]
             try:
                 res = run_osc_cmd(cmd, dry_run=self.dry_run, mutating=False)
-            except Exception as e:  # ruff: ignore[blind-except]
+            except Exception as e:  # ruff: ignore[catch-exception-or-base-exception]
                 log.warning("Gitea PR check failed: %s", e)
                 return False
 
@@ -767,7 +767,7 @@ class AutoSubmitter:
             ]
             try:
                 res = run_osc_cmd(cmd, dry_run=self.dry_run, mutating=False)
-            except Exception as e:  # ruff: ignore[blind-except]
+            except Exception as e:  # ruff: ignore[catch-exception-or-base-exception]
                 log.warning("OBS SR check failed: %s", e)
                 return False
 
@@ -878,7 +878,7 @@ class AutoSubmitter:
 
         try:
             tree = ET.parse("_service")  # ruff: ignore[suspicious-xml-element-tree-usage]
-        except Exception as e:  # ruff: ignore[blind-except]
+        except Exception as e:  # ruff: ignore[catch-exception-or-base-exception]
             log.warning("Failed to parse _service file: %s", e)
             return
 
@@ -889,7 +889,7 @@ class AutoSubmitter:
                 service.set("mode", "disabled")
         try:
             tree.write("_service", encoding="utf-8", xml_declaration=True)
-        except Exception as e:  # ruff: ignore[blind-except]
+        except Exception as e:  # ruff: ignore[catch-exception-or-base-exception]
             log.warning("Failed to write updated _service file: %s", e)
 
     def _create_submit_requests(self, package: str, version: str) -> bool:
@@ -977,7 +977,7 @@ class AutoSubmitter:
             try:
                 res = run_osc_cmd(cmd)
                 pathlib.Path(f"{package}-factory.spec").write_text(res.stdout, encoding="utf-8")
-            except Exception as e:  # ruff: ignore[blind-except]
+            except Exception as e:  # ruff: ignore[catch-exception-or-base-exception]
                 log.warning("Failed to cat spec: %s", e)
 
             diff_text = get_spec_changes_in_requirements(package, self.src_project)
@@ -1110,7 +1110,7 @@ def _get_packages_to_submit(dst_project: str, osc_cmd_str: str, *, dry_run: bool
 app = typer.Typer(add_completion=False)
 
 
-def _run_submissions(  # ruff: ignore[complex-structure, too-many-branches, too-many-arguments, too-many-locals, too-many-statements]
+def _run_submissions(  # ruff: ignore[complex-structure, too-many-branches, too-many-parameters, too-many-locals, too-many-statements]
     src_project: str,
     dst_project: str,
     staging_project: str,
@@ -1268,7 +1268,7 @@ def _run_submissions(  # ruff: ignore[complex-structure, too-many-branches, too-
 
 
 @app.command()
-def main(  # ruff: ignore[too-many-arguments, too-many-positional-arguments]
+def main(  # ruff: ignore[too-many-parameters, too-many-positional-parameters]
     src_project: Annotated[str, typer.Option(envvar="src_project")] = "devel:openQA",
     dst_project: Annotated[str, typer.Option(envvar="dst_project")] = "",
     staging_project: Annotated[str, typer.Option(envvar="staging_project")] = "",

@@ -245,7 +245,7 @@ def _repeat_notes(cluster: list[JsonDict], shown: list[JsonDict]) -> list[str]:
     return notes
 
 
-def _step_lines(  # ruff: ignore[too-many-arguments]
+def _step_lines(  # ruff: ignore[too-many-parameters]
     step: JsonDict, *, output: bool, info_lines: int, fail_label: str, failure: list[str], notes: list[str]
 ) -> list[str]:
     """Render a step: record_info as title plus `info_lines` body lines, a command with its output tail if `output`.
@@ -294,7 +294,7 @@ def _near_notes(
     )
 
 
-def _step_context(  # ruff: ignore[too-many-arguments, too-many-positional-arguments]
+def _step_context(  # ruff: ignore[too-many-parameters, too-many-positional-parameters]
     all_details: list[JsonDict],
     cluster: list[JsonDict],
     before: list[JsonDict],
@@ -537,7 +537,7 @@ def _preamble(
     return out, uploads, booted_to_login
 
 
-def _analyze(  # ruff: ignore[too-many-arguments]
+def _analyze(  # ruff: ignore[too-many-parameters]
     oqa: OpenQA, job_id: str, context_lines: int, out: list[str], api_job: JsonDict | None, *, include_softfailed: bool
 ) -> None:
     out += [f"OpenQA {'Failed/Softfailed' if include_softfailed else 'Failed'} Job Analysis:", ""]

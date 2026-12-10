@@ -1,5 +1,5 @@
 # Copyright SUSE LLC
-# ruff: file-ignore[boolean-type-hint-positional-argument, compare-to-empty-string, unused-variable]
+# ruff: file-ignore[boolean-annotated-positional-parameter, compare-to-empty-string, unused-variable]
 """Unit tests for os-autoinst-obs-auto-submit."""
 
 from __future__ import annotations

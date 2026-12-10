@@ -1,5 +1,5 @@
 # Copyright SUSE LLC
-# ruff: file-ignore[boolean-type-hint-positional-argument, boolean-default-value-positional-argument, boolean-positional-value-in-call, line-too-long, pytest-assert-in-except, unused-function-argument]
+# ruff: file-ignore[boolean-annotated-positional-parameter, boolean-positional-parameter-default, boolean-positional-value-in-call, line-too-long, pytest-assert-in-except, unused-function-parameter]
 """tests for openqa-trigger-bisect-jobs."""
 
 import importlib.machinery

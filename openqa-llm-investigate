@@ -1085,11 +1085,11 @@ def _post_summary(client: httpx.Client, base_url: str, job_id: str, comment: str
 
 
 @app.command()
-def investigate(  # ruff: ignore[too-many-arguments, too-many-positional-arguments]
+def investigate(  # ruff: ignore[too-many-parameters, too-many-positional-parameters]
     job_url: str = typer.Argument(..., help="The openQA test URL or job ID for which to trigger LLM investigation"),
     verbose: Annotated[int, typer.Option("--verbose", "-v", count=True, help="Increase verbosity")] = 0,
-    quiet: Annotated[bool, typer.Option("--quiet", "-q", help="Quiet mode")] = False,  # ruff: ignore[boolean-default-value-positional-argument]
-    dry: Annotated[  # ruff: ignore[boolean-default-value-positional-argument]
+    quiet: Annotated[bool, typer.Option("--quiet", "-q", help="Quiet mode")] = False,  # ruff: ignore[boolean-positional-parameter-default]
+    dry: Annotated[  # ruff: ignore[boolean-positional-parameter-default]
         bool,
         typer.Option(
             "--dry",
@@ -1097,14 +1097,14 @@ def investigate(  # ruff: ignore[too-many-arguments, too-many-positional-argumen
             " or in an excluded group",
         ),
     ] = False,
-    print_prompt: Annotated[  # ruff: ignore[boolean-default-value-positional-argument]
+    print_prompt: Annotated[  # ruff: ignore[boolean-positional-parameter-default]
         bool,
         typer.Option(
             "--print-prompt",
             help="Print the LLM prompts and exit: no LLM call, no comment check, nothing posted to openQA",
         ),
     ] = False,
-    force: Annotated[  # ruff: ignore[boolean-default-value-positional-argument]
+    force: Annotated[  # ruff: ignore[boolean-positional-parameter-default]
         bool,
         typer.Option(
             "--force",

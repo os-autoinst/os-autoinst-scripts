@@ -94,7 +94,7 @@ def restart_job_ids(
 
 
 @app.command()
-def main(  # ruff: ignore[too-many-arguments]
+def main(  # ruff: ignore[too-many-parameters]
     *,
     host: Annotated[
         str,
