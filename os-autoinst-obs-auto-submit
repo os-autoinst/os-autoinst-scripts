@@ -1283,7 +1283,7 @@ def main(  # ruff: ignore[too-many-arguments, too-many-positional-arguments]
     git_user: Annotated[str, typer.Option(envvar="git_user")] = "os-autoinst-obs-workflow",
     submit_target_extra: Annotated[
         str, typer.Option(envvar="submit_target_extra")
-    ] = "openSUSE:Backports:SLE-15-SP7:Update,openSUSE:Leap:16.0",
+    ] = "openSUSE:Backports:SLE-15-SP7:Update,openSUSE:Leap:16.0,openSUSE:Leap:16.1",
     packages: Annotated[str | None, typer.Option(envvar="packages")] = None,
     skip_wait_for_build: Annotated[bool, typer.Option(envvar="skip_wait_for_build")] = False,
     cleanup_dir: Annotated[bool, typer.Option(envvar="cleanup_dir")] = True,
