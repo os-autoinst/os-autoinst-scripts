@@ -16,6 +16,7 @@ import json
 import logging
 import os
 import random
+import statistics
 import sys
 import urllib.error
 import urllib.request
@@ -114,26 +115,28 @@ def pair_order(seed: int, job_id: int) -> list[str]:
     return ["control", "candidate"] if digest[0] % 2 else ["candidate", "control"]
 
 
-def judge_pair(judge: Judge, first: str, second: str, job_id: int, seed: int) -> dict[str, Any]:
-    """Judge one pair in both orders and return the decided winner in arm terms."""
-    arms_first = pair_order(seed, job_id)
-    prompts = {
-        "forward": RUBRIC.replace("{a}", first).replace("{b}", second),
-        "swapped": RUBRIC.replace("{a}", second).replace("{b}", first),
-    }
+def judge_pair(judge: Judge, candidate: str, control: str, job_id: int, seed: int) -> dict[str, Any]:
+    """Judge one pair in both orders; return the decided winner and each arm's rubric total."""
+    texts = {"candidate": candidate, "control": control}
+    order = pair_order(seed, job_id)
     verdicts: dict[str, str] = {}
-    for name, prompt in prompts.items():
-        answer = judge.ask(prompt)
+    totals = dict.fromkeys(ARMS, 0)
+    for name, arms in (("forward", order), ("swapped", list(reversed(order)))):
+        answer = judge.ask(RUBRIC.replace("{a}", texts[arms[0]]).replace("{b}", texts[arms[1]]))
         position = str(answer["winner"]).upper()
-        arms = arms_first if name == "forward" else list(reversed(arms_first))
         verdicts[name] = {"A": arms[0], "B": arms[1]}.get(position, "tie")
+        for slot, arm in (("A", arms[0]), ("B", arms[1])):
+            scores = (answer.get("scores") or {}).get(slot) or {}
+            totals[arm] += sum(int(scores.get(axis, 0)) for axis in AXES)
     agreed = verdicts["forward"] == verdicts["swapped"]
     return {
         "job_id": job_id,
         "outcome": verdicts["forward"] if agreed else "ambiguous",
         "forward": verdicts["forward"],
         "swapped": verdicts["swapped"],
-        "position": arms_first[0],
+        "position": order[0],
+        "scores": totals,
+        "score_delta": totals["candidate"] - totals["control"],
     }
 
 
@@ -216,6 +219,7 @@ def summarise(pairs: list[dict[str, Any]], references: dict[int, str], human: di
         else None
     )
     interval = bootstrap_ci(keyed)
+    deltas = [int(pair.get("score_delta") or 0) for pair in pairs]
     return {
         "pairs": len(pairs),
         "decided": sum(outcome in ARMS for outcome in outcomes),
@@ -226,6 +230,9 @@ def summarise(pairs: list[dict[str, Any]], references: dict[int, str], human: di
         "win_rate": win_rate(outcomes),
         "win_rate_ci": interval,
         "kappa": agreement,
+        "score_delta_median": statistics.median(deltas) if deltas else None,
+        "score_delta_positive": sum(delta > 0 for delta in deltas),
+        "score_delta_negative": sum(delta < 0 for delta in deltas),
         "by_reference": {
             reference: win_rate([outcome for key, outcome in keyed if key == reference])
             for reference in sorted({key for key, _outcome in keyed})

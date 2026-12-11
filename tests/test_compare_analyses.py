@@ -107,6 +107,39 @@ class TestJudgePair(unittest.TestCase):
         assert result["outcome"] == "tie"
 
 
+class TestPromptOrder(unittest.TestCase):
+    """The arm in position A follows the seeded order; the prompt content must move with it."""
+
+    @staticmethod
+    def test_first_prompt_starts_with_the_arm_in_position_a() -> None:
+        judge = Judge("http://j", "m", "k")
+        order = pair_order(7, 1)
+        seen: list[str] = []
+
+        def ask(prompt: str) -> dict[str, str]:
+            seen.append(prompt)
+            return {"winner": "A", "scores": {}}
+
+        with patch.object(judge, "ask", side_effect=ask):
+            result = judge_pair(judge, "CANDIDATE TEXT", "CONTROL TEXT", 1, 7)
+        first = "CANDIDATE TEXT" if order[0] == "candidate" else "CONTROL TEXT"
+        second = "CONTROL TEXT" if order[0] == "candidate" else "CANDIDATE TEXT"
+        assert seen[0].index(first) < seen[0].index(second)
+        assert seen[1].index(second) < seen[1].index(first)
+        assert result["position"] == order[0]
+
+    @staticmethod
+    def test_score_delta_follows_the_rubric_totals() -> None:
+        judge = Judge("http://j", "m", "k")
+        high = {"evidence": 5, "diagnosis": 5, "actionability": 5, "no_invention": 5, "completeness": 5}
+        low = {"evidence": 1, "diagnosis": 1, "actionability": 1, "no_invention": 1, "completeness": 1}
+        calls = iter([{"winner": "A", "scores": {"A": high, "B": low}}, {"winner": "B", "scores": {"A": low, "B": high}}])
+        with patch.object(judge, "ask", side_effect=lambda _prompt: next(calls)):
+            result = judge_pair(judge, "c", "k", 1, 7)
+        assert result["score_delta"] == (25 + 25) - (5 + 5)
+        assert result["scores"]["candidate"] == 50
+
+
 class TestJudgeRetry(unittest.TestCase):
     """An unparseable answer is retried once and then reported."""
 
