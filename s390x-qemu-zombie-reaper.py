@@ -14,6 +14,7 @@ import concurrent.futures
 import contextlib
 import fcntl
 import json
+import math
 import netrc
 import os
 import shlex
@@ -25,6 +26,7 @@ import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
+from datetime import timedelta
 from enum import StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated
@@ -89,6 +91,7 @@ for entry in os.scandir('/proc'):
 """.strip()
 
 FAILED_JOB_RESULTS = frozenset({"failed", "incomplete", "parallel_failed", "timeout_exceeded"})
+REBOOT_STATE_MAX_AGE_SECONDS = int(timedelta(days=1).total_seconds())
 
 
 @dataclass(frozen=True)
@@ -267,7 +270,7 @@ def wait_for_host(host: str, config: ReaperConfig, *, deadline: float | None = N
     """Poll the host over SSH until it responds or the deadline (epoch seconds) passes. Checks at least once."""
     print(f"Waiting for {host} to become responsive over SSH...")
     if deadline is None:
-        deadline = time.time() + config.max_wait_minutes * 60
+        deadline = time.time() + timedelta(minutes=config.max_wait_minutes).total_seconds()
 
     while True:
         # Use short timeout to avoid hanging indefinitely
@@ -296,15 +299,33 @@ def wait_for_host(host: str, config: ReaperConfig, *, deadline: float | None = N
     return False
 
 
-def read_reboot_state(config: ReaperConfig) -> dict[str, object]:
-    """Return the host to last-reboot-time mapping, empty if disabled, missing or corrupt."""
+def _as_timestamp(value: object) -> float | None:
+    """Return a finite numeric timestamp as float, or None for non-numeric, non-finite and unrepresentable values."""
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return None
+    try:
+        timestamp = float(value)
+    except OverflowError:
+        return None
+    return timestamp if math.isfinite(timestamp) else None
+
+
+def read_reboot_state(config: ReaperConfig) -> dict[str, float]:
+    """Return the host to last-reboot-time mapping, empty if disabled, missing or corrupt.
+
+    Entries older than max(REBOOT_STATE_MAX_AGE_SECONDS, max_wait_minutes expressed in seconds) and
+    non-numeric entries are dropped so a long-forgotten or malformed reboot cannot masquerade as a recent one.
+    """
     if config.state_file is None:
         return {}
     try:
         data = json.loads(config.state_file.read_text())
     except (OSError, ValueError):
         return {}
-    return data if isinstance(data, dict) else {}
+    if not isinstance(data, dict):
+        return {}
+    oldest = time.time() - max(REBOOT_STATE_MAX_AGE_SECONDS, timedelta(minutes=config.max_wait_minutes).total_seconds())
+    return {host: ts for host, value in data.items() if (ts := _as_timestamp(value)) is not None and ts >= oldest}
 
 
 def record_reboot(host: str, config: ReaperConfig) -> None:
@@ -323,14 +344,21 @@ def record_reboot(host: str, config: ReaperConfig) -> None:
 
 def boot_deadline(config: ReaperConfig) -> float:
     """Deadline for a host to come back after a reboot or HMC reset."""
-    return time.time() + config.boot_wait_minutes * 60
+    return time.time() + timedelta(minutes=config.boot_wait_minutes).total_seconds()
 
 
 def reboot_deadline(host: str, config: ReaperConfig) -> float:
-    """Deadline until which an unreachable host may still be booting, counted from its last recorded reboot."""
-    last_reboot = read_reboot_state(config).get(host)
-    base = last_reboot if isinstance(last_reboot, int | float) else time.time()
-    return base + config.max_wait_minutes * 60
+    """Deadline until which an unreachable host may still be booting, counted from its last recorded reboot.
+
+    A recorded reboot older than max_wait_minutes or in the future is stale: the host either rebooted before
+    the wait window or the clock is off, so the deadline is counted from the current time instead of an
+    unreliable recorded instant.
+    """
+    now = time.time()
+    wait_seconds = timedelta(minutes=config.max_wait_minutes).total_seconds()
+    last_reboot = read_reboot_state(config).get(host, now)
+    base = last_reboot if now - wait_seconds <= last_reboot <= now else now
+    return base + wait_seconds
 
 
 class HmcError(Exception):
@@ -477,15 +505,17 @@ def hmc_force_reboot(host: str, config: ReaperConfig) -> bool:
     return True
 
 
-def recover_host(host: str, config: ReaperConfig, *, wait_first: bool = True) -> bool:
+def recover_host(host: str, config: ReaperConfig) -> bool:
     """Wait for the host to boot over SSH, forcing a reset and load via HMC if it does not return."""
-    if wait_first and wait_for_host(host, config, deadline=boot_deadline(config)):
+    if wait_for_host(host, config, deadline=boot_deadline(config)):
         return True
     if not config.hmc_fallback:
         return False
     print(f"Host {host} did not come back over SSH, forcing reset and load via HMC...")
+    if not hmc_force_reboot(host, config):
+        return False
     record_reboot(host, config)
-    return hmc_force_reboot(host, config) and wait_for_host(host, config, deadline=boot_deadline(config))
+    return wait_for_host(host, config, deadline=boot_deadline(config))
 
 
 def reboot_command(host: str, config: ReaperConfig) -> tuple[str, str]:
@@ -511,22 +541,25 @@ def issue_reboot(host: str, config: ReaperConfig) -> None:
     run_cmd(reboot_cmd, check=False, verbose=config.verbose, timeout=config.ssh_timeout + 15)
 
 
-def recover_for_jobs(host: str, jobs: list[int], config: ReaperConfig, *, host_down: bool) -> bool:
-    """Wait for the host to be back (or force it via HMC) and apply the stability delay. False if it did not return."""
+def recover_for_jobs(host: str, jobs: list[int], config: ReaperConfig) -> bool:
+    """Wait for the host to be back (or force it via HMC) and apply the stability delay. False if it did not return.
+
+    A host flagged as down may merely be slow to finish booting, so it gets the same SSH wait window as any
+    other host before the HMC reset is attempted.
+    """
     if config.dry_run:
-        if not host_down:
-            print(f"[DRY-RUN] Would wait for {host} to be responsive over SSH.")
+        print(f"[DRY-RUN] Would wait for {host} to be responsive over SSH.")
         if config.hmc_fallback:
             print(f"[DRY-RUN] Would force reset and load {host} via HMC if it stays unresponsive.")
         if jobs:
             print(f"[DRY-RUN] Would wait an additional {config.stability_delay_minutes} minutes.")
         return True
-    if not recover_host(host, config, wait_first=not host_down):
+    if not recover_host(host, config):
         print(f"Host {host} did not come back online. Skipping job retriggering.")
         return False
     if jobs and config.stability_delay_minutes > 0:
         print(f"Waiting {config.stability_delay_minutes} minutes for host stability before restarting jobs...")
-        time.sleep(config.stability_delay_minutes * 60)
+        time.sleep(timedelta(minutes=config.stability_delay_minutes).total_seconds())
     return True
 
 
@@ -556,7 +589,7 @@ def trigger_actions(
     else:
         issue_reboot(host, config)
 
-    if (jobs or host_down) and not recover_for_jobs(host, jobs, config, host_down=host_down):
+    if (jobs or host_down) and not recover_for_jobs(host, jobs, config):
         return
 
     restart_failed_jobs(jobs, config)
