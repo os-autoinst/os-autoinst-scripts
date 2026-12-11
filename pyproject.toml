@@ -35,7 +35,7 @@ dev = [
     "coverage",
     "gitlint-core",
     "radon",
-    "ruff>=0.17.5",
+    "ruff>=0.17.7",
     "vulture",
     "ty>=0.0.21",
 ]
@@ -121,12 +121,12 @@ extend-select =[
 ]
 
 ignore = [
-    "incorrect-blank-line-before-class",   # incorrect-blank-line-before-class
+    "incorrect-blank-line-before-class-docstring",   # incorrect-blank-line-before-class-docstring
     "len-test", # use-implicit-booleaness-not-len
-    "multi-line-summary-second-line", # multi-line-summary-second-line
+    "multiline-docstring-summary-on-first-line", # multiline-docstring-summary-on-first-line
     "too-many-public-methods", # too-many-public-methods
-    "docstring-missing-returns", # docstring-missing-returns
-    "docstring-missing-exception", # docstring-missing-exception
+    "missing-docstring-returns-section", # missing-docstring-returns-section
+    "undocumented-raised-exception", # undocumented-raised-exception
     "missing-trailing-comma", # missing-trailing-comma
     "suspicious-subprocess-import", # suspicious-subprocess-import
     "undocumented-public-init", # undocumented-public-init
@@ -139,7 +139,7 @@ ignore = [
 max-complexity = 9
 
 [tool.ruff.lint.per-file-ignores]
-"tests/*" = ["magic-value-comparison", "any-type", "too-many-arguments", "assert", "hardcoded-password-string", "hardcoded-password-func-arg", "too-many-positional-arguments", "undocumented-public-function", "private-member-access", "shared-clock-mock"]
+"tests/*" = ["magic-value-comparison", "any-type", "too-many-parameters", "assert", "hardcoded-password-string", "hardcoded-password-argument", "too-many-positional-parameters", "undocumented-public-function", "private-member-access", "shared-clock-mock"]
 
 [tool.ruff.format]
 # Enable reformatting of code snippets in docstrings.

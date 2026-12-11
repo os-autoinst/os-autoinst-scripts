@@ -1,5 +1,5 @@
 # Copyright SUSE LLC
-# ruff: file-ignore[boolean-type-hint-positional-argument]
+# ruff: file-ignore[boolean-annotated-positional-parameter]
 """Unit tests for s390x-qemu-zombie-reaper.py."""
 
 from __future__ import annotations

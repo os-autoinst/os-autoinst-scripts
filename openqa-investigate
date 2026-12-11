@@ -134,7 +134,7 @@ class RetryTransport(httpx.HTTPTransport):
 class OpenQAClient:
     """A client for interacting with openQA API and front-end endpoints."""
 
-    def __init__(  # ruff: ignore[too-many-arguments]
+    def __init__(  # ruff: ignore[too-many-parameters]
         self,
         host_url: str,
         retries: int = 3,
@@ -465,7 +465,7 @@ def _check_clone_prerequisites(job_info: dict[str, Any], job_id: int) -> None:
         raise typer.Exit(code=2)
 
 
-def _prepare_refspec_settings(  # ruff: ignore[too-many-arguments, too-many-positional-arguments]
+def _prepare_refspec_settings(  # ruff: ignore[too-many-parameters, too-many-positional-parameters]
     client: OpenQAClient,
     origin: int,
     base_name: str,
@@ -501,7 +501,7 @@ def _prepare_refspec_settings(  # ruff: ignore[too-many-arguments, too-many-posi
     return settings, name_ext
 
 
-def _build_clone_settings(  # ruff: ignore[too-many-arguments, too-many-positional-arguments]
+def _build_clone_settings(  # ruff: ignore[too-many-parameters, too-many-positional-parameters]
     client: OpenQAClient,
     job_info: dict[str, Any],
     origin: int,
@@ -545,7 +545,7 @@ def _build_clone_settings(  # ruff: ignore[too-many-arguments, too-many-position
     return settings, name
 
 
-def clone(  # ruff: ignore[too-many-arguments, too-many-positional-arguments]
+def clone(  # ruff: ignore[too-many-parameters, too-many-positional-parameters]
     client: OpenQAClient,
     origin: int,
     job_id: int,
@@ -588,7 +588,7 @@ def clone(  # ruff: ignore[too-many-arguments, too-many-positional-arguments]
     return result_line
 
 
-def _trigger_regression_jobs(  # ruff: ignore[too-many-arguments, too-many-positional-arguments]
+def _trigger_regression_jobs(  # ruff: ignore[too-many-parameters, too-many-positional-parameters]
     client: OpenQAClient,
     job_id: int,
     last_good: int,
@@ -682,7 +682,7 @@ def _trigger_regression_jobs(  # ruff: ignore[too-many-arguments, too-many-posit
         )
 
 
-def trigger_jobs(  # ruff: ignore[too-many-arguments]
+def trigger_jobs(  # ruff: ignore[too-many-parameters]
     client: OpenQAClient,
     job_id: int,
     extra_settings: list[str] | None,
@@ -874,7 +874,7 @@ def _verify_retry_job(client: OpenQAClient, retry_name: str, job_id: int, origin
     return origin_job_id, True
 
 
-def _build_investigation_comment(  # ruff: ignore[too-many-arguments, too-many-positional-arguments]
+def _build_investigation_comment(  # ruff: ignore[too-many-parameters, too-many-positional-parameters]
     client: OpenQAClient,
     job_id: int,
     retry_name: str,
@@ -968,7 +968,7 @@ def post_investigate(
         raise typer.Exit(code=2)
 
 
-def run_investigation_logic(  # ruff: ignore[too-many-arguments, complex-structure, too-many-branches]
+def run_investigation_logic(  # ruff: ignore[too-many-parameters, complex-structure, too-many-branches]
     client: OpenQAClient,
     job_id: int,
     *,
@@ -1057,7 +1057,7 @@ app = typer.Typer(add_completion=False)
 
 
 @app.command()
-def main(  # ruff: ignore[too-many-arguments]
+def main(  # ruff: ignore[too-many-parameters]
     job_id: Annotated[
         str,
         typer.Argument(

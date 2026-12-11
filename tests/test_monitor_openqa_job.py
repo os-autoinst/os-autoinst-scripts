@@ -1,5 +1,5 @@
 # Copyright SUSE LLC
-# ruff: file-ignore[boolean-type-hint-positional-argument]
+# ruff: file-ignore[boolean-annotated-positional-parameter]
 """Unit tests for monitor-openqa_job."""
 
 from __future__ import annotations

@@ -85,7 +85,7 @@ app = typer.Typer(add_completion=False, context_settings={"help_option_names": [
 
 
 @app.command()
-def main(  # ruff: ignore[too-many-arguments]
+def main(  # ruff: ignore[too-many-parameters]
     *,
     host: Annotated[str, typer.Option(envvar="openqa_url", help="openQA host URL.")] = "https://openqa.opensuse.org",
     distri: Annotated[str, typer.Option(envvar="distri")] = "opensuse",
