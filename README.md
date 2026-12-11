@@ -504,7 +504,7 @@ when the lock is stale. After changing `pyproject.toml`, update the lock and ver
 `dist/rpm/os-autoinst-scripts-deps.spec` from `dependencies.yaml`.
 
 Dependabot updates the lock weekly (Monday, 7 day cooldown after a release, major bumps
-grouped) and labels the PRs `dependencies`; mergify merges them once the checks pass.
+grouped) and labels the PRs `dependencies`; mergify merges them once the checks pass and one approval is given (only workflow-only bumps auto-merge on checks alone).
 
 #### openqa-label-known-issues
 Generate a list of recent incomplete jobs of your local openQA instance. Here's an example using `psql`:
