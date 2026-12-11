@@ -11,7 +11,7 @@ RUNNER ?= uv run --locked
 else
 $(warning uv not found or not callable; falling back to distribution packages, versions may differ from uv.lock)
 PYTHON_RUN ?=
-RUNNER ?= uv run
+RUNNER ?=
 endif
 
 ifndef CI
