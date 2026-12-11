@@ -177,6 +177,24 @@ The first prompt is cut to fit a default input budget so it stays within the mod
 
 In `openqa-label-known-issues-and-investigate-hook` its verdict decides what follows. On `BISECT: YES` it prints the job URL and `openqa-investigate` runs in full; the same happens when there is no verdict to go by (job opted out or already reviewed, no `BISECT` line, or the script failed). On `BISECT: NO` with `Restart: YES` it prints `retry:<job URL>` and the hook triggers only the retry job (`openqa-investigate --retry-only`), which reports a likely sporadic failure on the job if it passes. On `BISECT: NO` without `Restart: YES` nothing is triggered.
 
+The comment ends with the verdict: the classification in the header and the `BISECT` and `Restart` recommendation as
+a list, e.g.
+
+```
+**LLM Investigation summary:** Product bug
+
+* isosize: the test died with boom
+...
+* **BISECT:** NO — widespread
+* **Restart:** NO — needle mismatch
+
+*BISECT gates an automatic bisect run, Restart recommends a rerun.*
+```
+
+The reply is free text and small models merge the three lines into one or echo the choice list of the prompt, so it
+is normalized to one line per label first: a label counts at the start of a line or after another label's answer, its
+answer ends at the next label or at the newline, and the last answer wins. Only `BISECT: YES` schedules a bisect run.
+
 If `SMELT_GRAPHQL_URL` is set to a SMELT GraphQL endpoint, the submissions from the job's `*_TEST_ISSUES` settings and their packages are added to the prompt. If unset or unreachable, the section is omitted.
 To check it by hand without calling the LLM: `SMELT_GRAPHQL_URL=<url> ./openqa-llm-investigate --print-prompt <job URL>`
 
