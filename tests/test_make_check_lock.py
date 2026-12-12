@@ -33,3 +33,4 @@ def test_check_lock_rejects_a_lock_that_does_not_match_pyproject(tmp_path: Path)
     pyproject.write_text(drifted)
     result = run_check_lock(tmp_path)
     assert result.returncode != 0
+    assert "needs to be updated" in result.stderr
