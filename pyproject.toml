@@ -37,7 +37,7 @@ dev = [
     "radon",
     "ruff==0.17.7",
     "vulture",
-    "ty==0.0.107",
+    "ty==1.2.0",
 ]
 
 [build-system]
