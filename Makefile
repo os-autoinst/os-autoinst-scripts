@@ -3,7 +3,7 @@ SH_SHELLCHECK_FILES ?= $(shell file --mime-type * | sed -n 's/^\(.*\):.*text\/x-
 PY_FILES ?= $(shell set -o pipefail; file --mime-type $$(git ls-files) | grep -E '.py:|text/x-script\.python|text/x-python' | cut -d: -f1)
 COV_MODULES ?= $(shell grep -hoE 'SourceFileLoader.".[a-z0-9][a-z_0-9]*' tests/*.py | cut -d'"' -f2 | sort -u)
 # Run tools through the locked uv environment by default; fall back to distribution packages on PATH
-# if uv is missing or cannot be called. Override, e.g. PYTHON_RUN="" to skip uv.
+# if uv is missing or cannot be called. Override, e.g. PYTHON_RUN="" RUNNER="" to skip uv.
 UV_AVAILABLE := $(shell uv --version >/dev/null 2>&1 && echo 1)
 ifeq ($(UV_AVAILABLE),1)
 PYTHON_RUN ?= uv run --locked
@@ -113,6 +113,7 @@ test-with-coverage: ## Run python tests with coverage of the loaded root scripts
 
 .PHONY: install-python-deps
 install-python-deps:
+	@command -v uv >/dev/null 2>&1 || (echo "Command 'uv' not found, can not install the locked python dependencies" && false)
 	uv sync --locked --extra dev
 
 .PHONY: test-gitlint
