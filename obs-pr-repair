@@ -25,6 +25,7 @@ from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 import yaml
 
@@ -557,7 +558,9 @@ def is_obs_status_check(check: dict[str, Any]) -> bool:
     """Check if a check run or status check originates from OBS."""
     link = str(check.get("link", ""))
     name = str(check.get("name", ""))
-    return "build.opensuse.org" in link or name.startswith("OBS") or "continuous-integration/obs-helper" in name
+    host = (urlparse(link).hostname or "").lower()
+    is_obs_link = host == "build.opensuse.org" or host.endswith(".build.opensuse.org")
+    return is_obs_link or name.startswith("OBS") or "continuous-integration/obs-helper" in name
 
 
 def is_pr_grace_period_expired(updated_at_str: str, grace_seconds: int = 900) -> bool:
