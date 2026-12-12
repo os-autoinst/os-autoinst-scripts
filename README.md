@@ -209,6 +209,8 @@ Each LLM request names the job in the header `X-Openqa-Job`. With several LLM se
 For Google Vertex AI, set `GOOGLE_APPLICATION_CREDENTIALS` and `GCLOUD_PROJECT` (optionally `VERTEX_LOCATION`, default `global`), then e.g.
 `LLM_API=vertex LLM_MODEL=claude-sonnet-5-5@default ./openqa-llm-investigate https://openqa.opensuse.org/tests/123`.
 
+Which model and harness to run is measured, not guessed: [openqa-llm-benchmarks](https://github.com/okurz/openqa-llm-benchmarks) holds the datasets, the scoring tools and the records for the CPU-only backend on o3, including the deployed model and every candidate that was measured and rejected. Start at [docs/deployment.md](https://github.com/okurz/openqa-llm-benchmarks/blob/main/docs/deployment.md).
+
 ### openqa-list-incidents
 
 `openqa-list-incidents` lists the submissions tested by an openQA job, with their packages and bug references from SMELT. With `-v` it shows ticket URLs and titles, which needs `BUGZILLA_TOKEN` and `JIRA_TOKEN`.
