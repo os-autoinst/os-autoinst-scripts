@@ -3,6 +3,8 @@ name: 'Commit message check'
 on:
   workflow_call:
 
+permissions: {}
+
 jobs:
   base-check-commit-message:
     name: Check commit message
@@ -10,10 +12,14 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           fetch-depth: 0
       - name: Install gitlint
         run: pip install gitlint-core
       - name: Check commit messages
-        run: gitlint --commits origin/${{ github.base_ref }}..HEAD
+        run: |-
+          gitlint --commits origin/${{ github.base_ref }}..HEAD \
+            -c general.ignore-fixup-commits=false \
+            -c general.ignore-squash-commits=false \
+            -c general.ignore-fixup-amend-commits=false

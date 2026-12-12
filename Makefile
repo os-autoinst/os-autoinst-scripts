@@ -116,12 +116,18 @@ install-python-deps:
 	@command -v uv >/dev/null 2>&1 || (echo "Command 'uv' not found, can not install the locked python dependencies" && false)
 	uv sync --locked --extra dev
 
+# gitlint skips fixup!/squash!/amend! commits by default (CC2 only runs with
+# ignore-*-commits off), so the range check turns those defaults off; the
+# commit-msg hook keeps them and still accepts `git commit --fixup`.
 .PHONY: test-gitlint
 test-gitlint: ## Run commit message checks using gitlint
 	@command -v gitlint >/dev/null 2>&1 || (echo "Command 'gitlint' not found, can not execute commit message checks. Install with 'python3-gitlint' (openSUSE) or 'pip install gitlint-core'" && false)
 	@BASES=$$(for i in upstream/master upstream/main origin/master origin/main master main; do git rev-parse --verify $$i 2>/dev/null; done ||:); \
 	BASE=$$(git merge-base --independent $$BASES | head -n 1); \
-	gitlint --commits "$$BASE..HEAD"
+	gitlint --commits "$$BASE..HEAD" \
+		-c general.ignore-fixup-commits=false \
+		-c general.ignore-squash-commits=false \
+		-c general.ignore-fixup-amend-commits=false
 
 .PHONY: tidy
 tidy: check-file-command ## Format code and fix linting issues
