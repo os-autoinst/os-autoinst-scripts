@@ -49,7 +49,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y osc
       - name: Install python dependencies
-        run: uv sync
+        run: uv sync --locked
       - name: Configure osc credentials
         run: |
           mkdir -p ~/.config/osc/
@@ -66,7 +66,7 @@ jobs:
           OSC_USER: ${{ secrets.OSC_USER }}
           OSC_PASS: ${{ secrets.OSC_PASS }}
       - name: Verify script imports
-        run: uv run ./obs-pr-repair --help
+        run: uv run --locked ./obs-pr-repair --help
       - name: Execute OBS PR Repair
         env:
           GH_TOKEN: ${{ secrets.GH_TOKEN_FOR_ACTIONS || secrets.GITHUB_TOKEN }}
@@ -78,7 +78,7 @@ jobs:
           INPUT_PR: ${{ inputs.pr }}
           INPUT_DRY_RUN: ${{ inputs.dry_run }}
         run: |
-          cmd=(uv run ./obs-pr-repair)
+          cmd=(uv run --locked ./obs-pr-repair)
           if [ -n "$PAYLOAD_REPO" ] && [ -n "$PAYLOAD_PR" ]; then
             cmd+=(--repo "$PAYLOAD_REPO" --pr "$PAYLOAD_PR")
           elif [ -n "$INPUT_REPO" ] && [ -n "$INPUT_PR" ]; then
