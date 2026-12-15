@@ -645,7 +645,7 @@ def classify_health(report: DiagnosticReport, context: ProjectContext) -> None:
         report.status = HealthStatus.MISSING_CHECKS
         report.suggested_action = (
             "No OBS status checks registered on GitHub for PR head commit after grace period. "
-            "Run with --rebuild to make OBS report the build results again."
+            "Run with --retrigger-workflow to cycle the PR and rerun the OBS workflow."
         )
     else:
         report.status = HealthStatus.HEALTHY
@@ -791,6 +791,11 @@ def recreate_project(
             log.info("Aborted.")
             return False
 
+    state = fetch_pr_state(context, runner=runner)
+    if state not in {"OPEN", "CLOSED"}:
+        log.error("PR #%d is in state %r, not deleting %s.", context.pr_number, state, context.obs_project)
+        return False
+
     log.info("Deleting project %s on OBS...", context.obs_project)
     del_res = runner([
         "osc",
@@ -803,17 +808,7 @@ def recreate_project(
     if del_res.returncode != 0 and "not found" not in del_res.stderr.lower():
         log.warning("Warning deleting project: %s", del_res.stderr.strip())
 
-    repo_arg = f"{context.owner}/{context.repo}"
-    log.info("Closing PR #%d on GitHub...", context.pr_number)
-    close_res = runner(["gh", "pr", "close", str(context.pr_number), "--repo", repo_arg])
-    if close_res.returncode != 0:
-        log.error("Error closing PR: %s", close_res.stderr.strip())
-        return False
-
-    log.info("Reopening PR #%d on GitHub...", context.pr_number)
-    reopen_res = runner(["gh", "pr", "reopen", str(context.pr_number), "--repo", repo_arg])
-    if reopen_res.returncode != 0:
-        log.error("Error reopening PR: %s", reopen_res.stderr.strip())
+    if not cycle_pr(context, runner=runner):
         return False
 
     log.info("PR cycled, verifying OBS project layout...")
@@ -899,6 +894,116 @@ def rebuild_project(context: ProjectContext, runner: CommandRunner = default_run
     return True
 
 
+REOPEN_ATTEMPTS = 2
+CYCLE_COOLDOWN_HOURS = 24.0
+
+
+def fetch_pr_state(context: ProjectContext, runner: CommandRunner = default_runner) -> str:
+    """Return the PR state GitHub reports, or an empty string when it cannot be read."""
+    res = runner([
+        "gh",
+        "pr",
+        "view",
+        str(context.pr_number),
+        "--repo",
+        f"{context.owner}/{context.repo}",
+        "--json",
+        "state",
+        "--jq",
+        ".state",
+    ])
+    if res.returncode != 0:
+        log.error("Error inspecting PR #%d: %s", context.pr_number, res.stderr.strip())
+        return ""
+    return res.stdout.strip()
+
+
+def close_pr(context: ProjectContext, runner: CommandRunner = default_runner) -> bool:
+    """Close the PR, accepting one that is already closed."""
+    state = fetch_pr_state(context, runner=runner)
+    if state == "CLOSED":
+        return True
+    if state != "OPEN":
+        log.error("PR #%d is in state %r, not cycling it.", context.pr_number, state)
+        return False
+    res = runner(["gh", "pr", "close", str(context.pr_number), "--repo", f"{context.owner}/{context.repo}"])
+    if res.returncode != 0:
+        log.error("Error closing PR #%d: %s", context.pr_number, res.stderr.strip())
+        return False
+    return True
+
+
+def reopen_pr(context: ProjectContext, runner: CommandRunner = default_runner) -> bool:
+    """Reopen the PR, retrying the CLI call and falling back to the REST API."""
+    repo_arg, target = f"{context.owner}/{context.repo}", str(context.pr_number)
+    for attempt in range(REOPEN_ATTEMPTS + 1):
+        if fetch_pr_state(context, runner=runner) == "OPEN":
+            return True
+        if attempt == REOPEN_ATTEMPTS:
+            break
+        res = runner(["gh", "pr", "reopen", target, "--repo", repo_arg])
+        if res.returncode != 0:
+            log.warning("Reopening PR #%d failed: %s", context.pr_number, res.stderr.strip())
+
+    res = runner(["gh", "api", "-X", "PATCH", f"repos/{repo_arg}/pulls/{target}", "-f", "state=open"])
+    if res.returncode == 0 and fetch_pr_state(context, runner=runner) == "OPEN":
+        log.info("PR #%d reopened through the REST API.", context.pr_number)
+        return True
+    log.error("PR #%d stayed closed: %s", context.pr_number, res.stderr.strip())
+    return False
+
+
+def cycle_pr(context: ProjectContext, runner: CommandRunner = default_runner) -> bool:
+    """Close and reopen the PR so the OBS SCM receives a fresh pull_request event.
+
+    OBS posts its status checks from a workflow run, so a commit whose run never
+    happened only gains them from a new GitHub event. A reopen is retried and
+    verified, because a PR left closed blocks its merge.
+    """
+    if not close_pr(context, runner=runner) or not reopen_pr(context, runner=runner):
+        return False
+    log.info("Cycled PR #%d, the OBS workflow receives a new pull_request event.", context.pr_number)
+    return True
+
+
+def was_cycled_recently(
+    context: ProjectContext,
+    runner: CommandRunner = default_runner,
+    cooldown_hours: float = CYCLE_COOLDOWN_HOURS,
+) -> bool:
+    """Report whether the PR was closed and reopened within the cooldown.
+
+    The PR timeline shows a cycle without needing write access, so this guard also
+    holds when the repair comment cannot be posted. An unreadable timeline counts
+    as a recent cycle: an unattended job must not repeat the cycle on every run.
+    """
+    res = runner([
+        "gh",
+        "api",
+        "--paginate",
+        f"repos/{context.owner}/{context.repo}/issues/{context.pr_number}/timeline?per_page=100",
+        "--jq",
+        '[.[]|select(.event=="closed" or .event=="reopened")|.created_at]|max',
+    ])
+    if res.returncode != 0:
+        log.error("Cannot read the timeline of PR #%d, skipping the cycle: %s", context.pr_number, res.stderr.strip())
+        return True
+    timestamps = [line.strip().strip('"') for line in res.stdout.splitlines()]
+    cycled = []
+    for timestamp in timestamps:
+        if not timestamp or timestamp == "null":
+            continue
+        try:
+            parsed = datetime.fromisoformat(timestamp)
+        except ValueError:
+            log.exception("Cannot parse the cycle date %r of PR #%d, skipping it.", timestamp, context.pr_number)
+            return True
+        cycled.append(parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC))
+    if not cycled:
+        return False
+    return (datetime.now(UTC) - max(cycled)).total_seconds() < cooldown_hours * 3600
+
+
 BOT_MARKER = "<!-- obs-pr-repair -->"
 MAX_REPAIRS_PER_SHA = 3
 
@@ -980,10 +1085,18 @@ def repair_missing_checks(
 ) -> tuple[bool, list[str]]:
     """Handle repair for MISSING_CHECKS status."""
     if dry_run:
-        log.info("[dry-run] Would trigger rebuild for %s", context.obs_project)
-        return True, ["rebuild_project"]
-    success = rebuild_project(context, runner=runner)
-    return success, ["rebuild_project"] if success else []
+        log.info("[dry-run] Would cycle PR #%d to re-trigger the OBS workflow", context.pr_number)
+        return True, ["cycle_pr"]
+    if fetch_pr_state(context, runner=runner) == "CLOSED":
+        success = cycle_pr(context, runner=runner)
+        return success, ["cycle_pr"] if success else []
+    if was_cycled_recently(context, runner=runner):
+        log.info(
+            "PR #%d was cycled within the last %g hours, not cycling again.", context.pr_number, CYCLE_COOLDOWN_HOURS
+        )
+        return True, []
+    success = cycle_pr(context, runner=runner)
+    return success, ["cycle_pr"] if success else []
 
 
 AUTO_REPAIR_HANDLERS: dict[HealthStatus, Callable[..., tuple[bool, list[str]]]] = {
@@ -1176,6 +1289,35 @@ def fetch_open_prs(repo: str, runner: CommandRunner = default_runner) -> list[in
         return []
 
 
+MAX_CYCLES_PER_SWEEP = 3
+
+
+def take_cycle_budget(options: argparse.Namespace) -> bool:
+    """Consume one PR cycle from the budget of this sweep."""
+    left = getattr(options, "cycles_left", MAX_CYCLES_PER_SWEEP)
+    if left <= 0:
+        return False
+    options.cycles_left = left - 1
+    return True
+
+
+def may_cycle(context: ProjectContext, options: argparse.Namespace, runner: CommandRunner = default_runner) -> bool:
+    """Check cooldown, PR state and sweep budget before spending a cycle on the PR."""
+    if was_cycled_recently(context, runner=runner):
+        log.info(
+            "PR #%d was cycled within the last %g hours, not cycling again.", context.pr_number, CYCLE_COOLDOWN_HOURS
+        )
+        return False
+    state = fetch_pr_state(context, runner=runner)
+    if state not in {"OPEN", "CLOSED"}:
+        log.info("PR #%d is in state %r, not cycling it.", context.pr_number, state)
+        return False
+    if not take_cycle_budget(options):
+        log.warning("Cycle budget of this sweep is used up, leaving PR #%d to the next run.", context.pr_number)
+        return False
+    return True
+
+
 def sweep_pr(
     repo_name: str,
     pr_num: int,
@@ -1203,6 +1345,8 @@ def sweep_pr(
     sys.stdout.write(f"{format_report(report, ctx)}\n")
 
     if options.auto_repair and report.status != HealthStatus.HEALTHY:
+        if report.status == HealthStatus.MISSING_CHECKS and not options.dry_run and not may_cycle(ctx, options, runner):
+            return report.status
         _, actions = auto_repair(ctx, report, runner=runner, dry_run=options.dry_run)
         if options.comment and actions:
             post_pr_comment(ctx, report, actions, runner=runner, dry_run=options.dry_run)
@@ -1231,6 +1375,7 @@ def sweep_organization(
         )
 
     results: dict[str, list[tuple[int, HealthStatus]]] = {}
+    options.cycles_left = MAX_CYCLES_PER_SWEEP
     repos = discover_org_repositories(org, runner=runner)
     log.info("Sweeping organization '%s' (%d repositories found)...", org, len(repos))
     for repo_name in repos:
@@ -1270,6 +1415,9 @@ def create_parser() -> argparse.ArgumentParser:
 
   # Trigger rebuild of healthy project:
   obs-pr-repair --rebuild --pr 7968
+
+  # Cycle the PR so OBS reruns its workflow and reports missing status checks:
+  obs-pr-repair --retrigger-workflow --pr 7968
 """,
     )
 
@@ -1298,6 +1446,11 @@ def create_parser() -> argparse.ArgumentParser:
         "--rebuild",
         action="store_true",
         help="Trigger package rebuild in OBS PR project",
+    )
+    action_group.add_argument(
+        "--retrigger-workflow",
+        action="store_true",
+        help="Cycle the PR so OBS reruns its workflow and reports the SCM status checks, ignoring the cooldown",
     )
     action_group.add_argument(
         "--auto-repair",
@@ -1397,6 +1550,7 @@ def run_action(
         "configure_repos": lambda: configure_repositories(context, runner=runner),
         "repair_branch": lambda: repair_branch(context, runner=runner),
         "rebuild": lambda: rebuild_project(context, runner=runner),
+        "retrigger_workflow": lambda: cycle_pr(context, runner=runner),
     }
     for flag, func in actions_map.items():
         if getattr(args, flag, False):
@@ -1435,12 +1589,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         args.configure_repos,
         args.repair_branch,
         args.rebuild,
+        args.retrigger_workflow,
         args.auto_repair,
     ]
     if sum(bool(a) for a in actions_specified) > 1:
         log.error(
             "Error: Only one of --recreate, --configure-repos, --repair-branch, --rebuild, "
-            "or --auto-repair may be specified."
+            "--retrigger-workflow or --auto-repair may be specified."
         )
         return 1
 
