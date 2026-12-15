@@ -1902,6 +1902,14 @@ def test_fetch_open_prs(desc: str, returncode: int, stdout: str, expected: list[
     assert sut.fetch_open_prs("os-autoinst/openQA", runner=runner) == expected, desc
 
 
+def test_fetch_open_prs_requests_oldest_first() -> None:
+    runner = MagicMock(return_value=make_completed_process(returncode=0, stdout="[]"))
+    sut.fetch_open_prs("os-autoinst/openQA", runner=runner)
+    cmd = runner.call_args.args[0]
+    assert cmd[cmd.index("--search") + 1] == "sort:created-asc"
+    assert cmd[cmd.index("--limit") + 1] == "100"
+
+
 def test_sweep_pr_context_failure() -> None:
     options = argparse.Namespace(auto_repair=False, comment=False, dry_run=False)
     runner = MagicMock(return_value=make_completed_process(returncode=1, stderr="fail"))

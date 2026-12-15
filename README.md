@@ -233,9 +233,10 @@ force-branches the package to the PR head and triggers a rebuild, and with `--co
 diagnosis to the PR.
 
 [.github/workflows/obs-pr-repair.yml](.github/workflows/obs-pr-repair.yml) sweeps
-`--org os-autoinst` every 20 minutes and also runs on `repository_dispatch` for a single PR. That
-workflow needs the secrets `OSC_USER`, `OSC_PASS` and `GH_TOKEN_FOR_ACTIONS` (falling back to
-`GITHUB_TOKEN`); it installs `osc` and uses the `gh` CLI of the runner image.
+`--org os-autoinst` every 20 minutes and also runs on `repository_dispatch` for a single PR. Each
+sweep covers the 100 oldest open PRs of a repository, so a PR that sat unrepaired does not age out of
+the window. That workflow needs the secrets `OSC_USER`, `OSC_PASS` and `GH_TOKEN_FOR_ACTIONS`
+(falling back to `GITHUB_TOKEN`); it installs `osc` and uses the `gh` CLI of the runner image.
 
 Diagnose a single PR, changing nothing:
 `uv run ./obs-pr-repair --repo os-autoinst/openQA --pr 7968 --auto-repair --comment --dry-run`
