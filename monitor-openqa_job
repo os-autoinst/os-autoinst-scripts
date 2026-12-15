@@ -14,13 +14,24 @@ import shlex
 import subprocess
 import sys
 import time
-from typing import Annotated, Any
+from typing import Annotated, Any, NamedTuple
 
 import tenacity
 import typer
 from openqa_client.client import OpenQA_Client
 
 log = logging.getLogger(__name__)
+
+STAGING_MANIFEST = "job_post_staging_packages"
+
+
+class JobOutcome(NamedTuple):
+    """Result of a monitored job and the OBS project it was tested against."""
+
+    final_id: int
+    result: str
+    version: str
+    obs_project: str
 
 
 def _get_product_status_and_job_ids(client: OpenQA_Client, product_id: int) -> tuple[str, list[int]]:
@@ -126,7 +137,9 @@ def run_osc_cmd(cmd: list[str]) -> subprocess.CompletedProcess[str]:
     return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")  # pragma: no cover
 
 
-def delete_packages_from_obs_project(obs_project: str, osc_cmd_str: str) -> None:
+def delete_packages_from_obs_project(
+    obs_project: str, osc_cmd_str: str, *, expected_srcmd5: dict[str, str] | None = None
+) -> None:
     log.info("delete_packages_from_obs_project()")
     cmd_ls = [*shlex.split(osc_cmd_str), "ls", obs_project]
     try:
@@ -141,6 +154,21 @@ def delete_packages_from_obs_project(obs_project: str, osc_cmd_str: str) -> None
         packages = []
 
     for package in packages:
+        if expected_srcmd5 is not None:
+            expected = expected_srcmd5.get(package)
+            if not expected:
+                log.info("Not deleting %s from %s: not released by this pipeline", package, obs_project)
+                continue
+            current = get_package_srcmd5(obs_project, package, osc_cmd_str)
+            if current != expected:
+                log.warning(
+                    "Not deleting %s from %s: it contains '%s' instead of the released '%s'",
+                    package,
+                    obs_project,
+                    current or "an unknown revision",
+                    expected,
+                )
+                continue
         log.info("Deleting %s from %s", package, obs_project)
         cmd_del = [
             *shlex.split(osc_cmd_str),
@@ -154,6 +182,60 @@ def delete_packages_from_obs_project(obs_project: str, osc_cmd_str: str) -> None
             run_osc_cmd(cmd_del)
         except subprocess.CalledProcessError as e:
             log.error("Failed to delete package %s from %s: %s", package, obs_project, get_err_msg(e))
+
+
+def get_package_srcmd5(obs_project: str, package: str, osc_cmd_str: str) -> str:
+    """Get the revision of a package which identifies it unambiguously (empty if unknown)."""
+    cmd = [*shlex.split(osc_cmd_str), "api", f"/source/{obs_project}/{package}"]
+    try:
+        res = run_osc_cmd(cmd)
+    except subprocess.CalledProcessError as e:
+        log.warning("Failed to determine the revision of %s/%s: %s", obs_project, package, get_err_msg(e))
+        return ""
+    match = re.search(r'srcmd5="([^"]+)"', res.stdout)
+    return match.group(1) if match else ""
+
+
+def load_staging_manifest(obs_project: str, path: str = STAGING_MANIFEST) -> dict[str, str] | None:
+    """Read the revisions which were released into the staging project (None if the manifest is missing)."""
+    try:
+        content = pathlib.Path(path).read_text(encoding="utf8")
+    except FileNotFoundError:
+        log.info("No '%s' found; the released revisions are unknown", path)
+        return None
+
+    released: dict[str, str] = {}
+    for line in content.splitlines():
+        try:
+            line_project, package, srcmd5 = line.split()
+        except ValueError:
+            continue
+        if line_project == obs_project:
+            released[package] = srcmd5
+    return released
+
+
+def cleanup_staging_project(outcomes: list[JobOutcome], staging_project: str, osc_cmd_str: str) -> None:
+    """Delete the staged packages which the failed jobs have tested.
+
+    The staging project is shared by all pipelines so it must only be cleaned up
+    when the failed jobs were actually tested against it. Otherwise a run which
+    has been triggered from the source project (because another pipeline still
+    owned the staging project) would delete the snapshot of that pipeline.
+    """
+    tested_projects = {
+        outcome.obs_project for outcome in outcomes if outcome.result != "passed" and outcome.obs_project
+    }
+    if tested_projects != {staging_project}:
+        log.warning(
+            "Not cleaning up '%s' as the failed jobs were tested against %s",
+            staging_project,
+            ", ".join(sorted(tested_projects)) or "an unknown project",
+        )
+        return
+    delete_packages_from_obs_project(
+        staging_project, osc_cmd_str, expected_srcmd5=load_staging_manifest(staging_project)
+    )
 
 
 def extract_comment_ids(api_output: str) -> list[str]:
@@ -228,8 +310,8 @@ def monitor_single_job(
     job_id: int,
     retries: int,
     sleep_time_val: int,
-) -> tuple[int, str, str]:
-    """Poll openQA job status until complete. Returns (final_id, result, version)."""
+) -> JobOutcome:
+    """Poll openQA job status until complete."""
     log.info("Waiting for %s/t%d to finish", client.baseurl, job_id)
     endpoint = f"jobs/{job_id}"
     params = {"follow": 1}
@@ -252,9 +334,13 @@ def monitor_single_job(
             endpoint = f"jobs/{current_id}"
 
         if state in {"done", "cancelled"}:
-            result = job.get("result", "")
-            version = job.get("settings", {}).get("VERSION", "")
-            return current_id, result, version
+            settings = job.get("settings", {})
+            return JobOutcome(
+                current_id,
+                job.get("result", ""),
+                settings.get("VERSION", ""),
+                settings.get("OPENQA_OBS_PROJECT", ""),
+            )
 
         time.sleep(sleep_time_val)
 
@@ -310,15 +396,17 @@ def main(
     job_ids = load_job_ids(host=host_val, path="job_post_response")
     failed_jobs: list[int] = []
     failed_versions: dict[str, int] = {}
+    outcomes: list[JobOutcome] = []
 
     client = OpenQA_Client(server=host_val)
     for job_id in job_ids:
-        final_id, result, version = monitor_single_job(client, job_id, retries, sleep_time_val)
-        log.info("Result of job %d: %s", final_id, result)
-        if result != "passed":
-            failed_jobs.append(final_id)
-            if obs_package_name and version:
-                failed_versions[version] = 1
+        outcome = monitor_single_job(client, job_id, retries, sleep_time_val)
+        log.info("Result of job %d: %s", outcome.final_id, outcome.result)
+        outcomes.append(outcome)
+        if outcome.result != "passed":
+            failed_jobs.append(outcome.final_id)
+            if obs_package_name and outcome.version:
+                failed_versions[outcome.version] = 1
 
     if not failed_jobs:
         raise typer.Exit(code=0)
@@ -328,7 +416,7 @@ def main(
         log.warning("%s/t%d", host_val, fid)
 
     # delete packages from staging project in error case as we will not continue submitting those packages
-    delete_packages_from_obs_project(staging_project_val, osc_cmd_str)
+    cleanup_staging_project(outcomes, staging_project_val, osc_cmd_str)
 
     comment_on_failed_jobs(
         osc_cmd_str=osc_cmd_str,

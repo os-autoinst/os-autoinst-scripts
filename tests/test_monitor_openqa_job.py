@@ -86,6 +86,91 @@ def test_delete_packages(mocker: MockerFixture, side_effects: Any, expected_call
     assert mock_run.call_count == expected_calls
 
 
+@pytest.mark.parametrize(
+    ("released_srcmd5", "current_srcmd5", "expected_deletions"),
+    [
+        ({"pkg1": "released"}, "released", ["pkg1"]),
+        ({"pkg1": "released"}, "newer", []),
+        ({"other": "released"}, "released", []),
+        ({}, "released", []),
+        ({"pkg1": "released"}, "", []),
+    ],
+)
+def test_delete_packages_only_released_revisions(
+    mocker: MockerFixture, released_srcmd5: dict[str, str], current_srcmd5: str, expected_deletions: list[str]
+) -> None:
+    mocker.patch("monitor_job.subprocess.run")
+    mocker.patch("monitor_job.run_osc_cmd", return_value=subprocess.CompletedProcess([], 0, stdout="pkg1\n"))
+    mock_srcmd5 = mocker.patch("monitor_job.get_package_srcmd5", return_value=current_srcmd5)
+
+    monitor_job.delete_packages_from_obs_project("proj", "osc", expected_srcmd5=released_srcmd5)
+
+    deletions = [c.args[0][-1] for c in monitor_job.run_osc_cmd.call_args_list if c.args[0][1] == "rdelete"]
+    assert deletions == expected_deletions
+    if released_srcmd5 and "pkg1" in released_srcmd5:
+        mock_srcmd5.assert_called_once_with("proj", "pkg1", "osc")
+    else:
+        mock_srcmd5.assert_not_called()
+
+
+def test_get_package_srcmd5(mocker: MockerFixture) -> None:
+    mocker.patch(
+        "monitor_job.run_osc_cmd",
+        return_value=subprocess.CompletedProcess([], 0, stdout='<directory name="pkg" srcmd5="abc123"></directory>'),
+    )
+    assert monitor_job.get_package_srcmd5("proj", "pkg", "osc") == "abc123"
+    monitor_job.run_osc_cmd.assert_called_once_with(["osc", "api", "/source/proj/pkg"])
+
+
+def test_get_package_srcmd5_failure(mocker: MockerFixture) -> None:
+    mocker.patch(
+        "monitor_job.run_osc_cmd",
+        side_effect=subprocess.CalledProcessError(1, "osc", stderr="HTTP Error 404: Not Found"),
+    )
+    assert not monitor_job.get_package_srcmd5("proj", "pkg", "osc")
+
+
+def test_load_staging_manifest(tmp_path: pathlib.Path) -> None:
+    manifest = tmp_path / "manifest"
+    manifest.write_text(
+        "devel:openQA:testing openQA abc123\ninvalid line\ndevel:openQA:testing os-autoinst def456\n", encoding="utf8"
+    )
+    assert monitor_job.load_staging_manifest("devel:openQA:testing", path=str(manifest)) == {
+        "openQA": "abc123",
+        "os-autoinst": "def456",
+    }
+    assert monitor_job.load_staging_manifest("devel:openQA:other", path=str(manifest)) == {}
+
+
+def test_load_staging_manifest_missing(tmp_path: pathlib.Path) -> None:
+    assert monitor_job.load_staging_manifest("devel:openQA:testing", path=str(tmp_path / "missing")) is None
+
+
+@pytest.mark.parametrize(
+    ("tested_projects", "expected_cleanup_project"),
+    [
+        (["devel:openQA:testing"], "devel:openQA:testing"),
+        # the trigger skipped the staging project as another pipeline owned it
+        (["devel:openQA"], None),
+        (["devel:openQA:testing", "devel:openQA"], None),
+        ([], None),
+    ],
+)
+def test_cleanup_staging_project(
+    mocker: MockerFixture, tested_projects: list[str], expected_cleanup_project: str | None
+) -> None:
+    mocker.patch("monitor_job.load_staging_manifest", return_value=None)
+    mock_delete = mocker.patch("monitor_job.delete_packages_from_obs_project")
+    outcomes = [monitor_job.JobOutcome(1, "failed", "Tumbleweed", p) for p in tested_projects]
+
+    monitor_job.cleanup_staging_project(outcomes, "devel:openQA:testing", "osc")
+
+    if expected_cleanup_project:
+        mock_delete.assert_called_once_with(expected_cleanup_project, "osc", expected_srcmd5=None)
+    else:
+        mock_delete.assert_not_called()
+
+
 def test_extract_comment_ids() -> None:
     xml = '<comment id="12">test failed</comment>\n<comment id="34">ok</comment>'
     assert monitor_job.extract_comment_ids(xml) == ["12"]
@@ -117,11 +202,24 @@ def test_post_comment(mocker: MockerFixture, fails: bool) -> None:
 @pytest.mark.parametrize(
     ("side_effects", "expected_id", "expected_res", "expected_ver", "should_raise"),
     [
-        ([{"job": {"id": 1, "state": "done", "result": "passed"}}], 1, "passed", "", False),
+        (
+            [{"job": {"id": 1, "state": "done", "result": "passed", "settings": {"OPENQA_OBS_PROJECT": "proj"}}}],
+            1,
+            "passed",
+            "",
+            False,
+        ),
         (
             [
                 {"job": {"id": 2, "state": "running"}},
-                {"job": {"id": 2, "state": "done", "result": "failed", "settings": {"VERSION": "1"}}},
+                {
+                    "job": {
+                        "id": 2,
+                        "state": "done",
+                        "result": "failed",
+                        "settings": {"VERSION": "1", "OPENQA_OBS_PROJECT": "proj"},
+                    }
+                },
             ],
             2,
             "failed",
@@ -147,27 +245,42 @@ def test_monitor_single_job(
             monitor_job.monitor_single_job(client, 1, 2, 0)
         assert exc.value.exit_code == 1
     else:
-        fid, res, ver = monitor_job.monitor_single_job(client, 1, 2, 0)
-        assert (fid, res, ver) == (expected_id, expected_res, expected_ver)
+        outcome = monitor_job.monitor_single_job(client, 1, 2, 0)
+        assert (outcome.final_id, outcome.result, outcome.version) == (expected_id, expected_res, expected_ver)
+        assert outcome.obs_project == "proj"
         assert mock_fetch.call_count == len(side_effects)
 
 
 @pytest.mark.parametrize(
     ("job_res", "pkg_name", "comment_obs", "env_patch", "expected_exit", "expected_skip_reason"),
     [
-        ((1, "passed", ""), "", "", {}, 0, None),
-        ((1, "failed", "15"), "", "", {}, 0, '{"failed_jobs": [1]}'),
-        ((1, "failed", "15"), "pkg", "1", {}, 0, '{"failed_jobs": [1]}'),
-        ((1, "passed", ""), "", "", {"OPENQA_CLI_RETRIES": "invalid"}, 0, None),
-        ((1, "passed", ""), "", "", {"PREFIX": "pre", "OSC": ""}, 0, None),
-        ((1, "passed", ""), "", "", {"OSC": "custom"}, 0, None),
+        (monitor_job.JobOutcome(1, "passed", "", "devel:openQA:testing"), "", "", {}, 0, None),
+        (monitor_job.JobOutcome(1, "failed", "15", "devel:openQA:testing"), "", "", {}, 0, '{"failed_jobs": [1]}'),
+        (monitor_job.JobOutcome(1, "failed", "15", "devel:openQA:testing"), "pkg", "1", {}, 0, '{"failed_jobs": [1]}'),
+        (
+            monitor_job.JobOutcome(1, "passed", "", "devel:openQA:testing"),
+            "",
+            "",
+            {"OPENQA_CLI_RETRIES": "invalid"},
+            0,
+            None,
+        ),
+        (
+            monitor_job.JobOutcome(1, "passed", "", "devel:openQA:testing"),
+            "",
+            "",
+            {"PREFIX": "pre", "OSC": ""},
+            0,
+            None,
+        ),
+        (monitor_job.JobOutcome(1, "passed", "", "devel:openQA:testing"), "", "", {"OSC": "custom"}, 0, None),
     ],
 )
 def test_main_flow(
     mocker: MockerFixture,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: pathlib.Path,
-    job_res: tuple[int, str, str],
+    job_res: monitor_job.JobOutcome,
     pkg_name: str,
     comment_obs: str,
     env_patch: dict[str, str],
