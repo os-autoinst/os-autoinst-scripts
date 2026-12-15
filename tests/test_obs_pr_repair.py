@@ -2106,6 +2106,13 @@ def test_fetch_open_prs(desc: str, returncode: int, stdout: str, expected: list[
     assert sut.fetch_open_prs("os-autoinst/openQA", runner=runner) == expected, desc
 
 
+def test_fetch_open_prs_warns_when_gh_fails(caplog: pytest.LogCaptureFixture) -> None:
+    runner = MagicMock(return_value=make_completed_process(returncode=1, stderr="search query rejected"))
+    with caplog.at_level("WARNING"):
+        assert sut.fetch_open_prs("os-autoinst/openQA", runner=runner) == []
+    assert "search query rejected" in caplog.text
+
+
 def test_fetch_open_prs_requests_oldest_first() -> None:
     runner = MagicMock(return_value=make_completed_process(returncode=0, stdout="[]"))
     sut.fetch_open_prs("os-autoinst/openQA", runner=runner)

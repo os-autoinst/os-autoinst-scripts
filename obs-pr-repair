@@ -1278,7 +1278,10 @@ def fetch_open_prs(repo: str, runner: CommandRunner = default_runner) -> list[in
         "--json",
         "number",
     ])
-    if res.returncode != 0 or not res.stdout.strip():
+    if res.returncode != 0:
+        log.warning("Cannot list open PRs of %s: %s", repo, res.stderr.strip())
+        return []
+    if not res.stdout.strip():
         return []
     try:
         data = json.loads(res.stdout)
