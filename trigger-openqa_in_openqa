@@ -23,12 +23,14 @@ osc=${osc:-retry -e -- osc}
 src_project=${src_project:-devel:openQA}
 staging_project=${staging_project:-${src_project}:testing}
 dst_project=${dst_project:-${src_project}:tested}
+staging_manifest=${staging_manifest:-"job_post_staging_packages"}
 scenario_definitions="${scenario_definitions:-"scenario-definitions.yaml"}"
 XMLSTARLET=$(command -v xmlstarlet || true)
 [[ -n $XMLSTARLET ]] || (echo "Need xmlstarlet" >&2 && exit 1)
 
+dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=/dev/null
-. "$(dirname "$0")"/_common
+. "$dir"/_common
 
 usage() {
     cat << EOF
@@ -69,9 +71,10 @@ main() {
     else
         create_devel_openqa_snapshot || rc=$?
         if [[ $rc != 0 ]]; then
-            # clean staging project in case the snapshot creation failed so we don't leave the staging project in an intermediate state
-            # note: This is best-effort as it might fail as well if the problem is OBS being down (for long enough so retries didn't help).
-            cleanup-obs-project "$staging_project" 'I am sure'
+            # Only roll back the snapshot this run created (if any). A blanket
+            # cleanup of the staging project would also delete the packages
+            # another pipeline released for its still running tests.
+            delete_released_packages
             return "$rc"
         fi
     fi
@@ -130,10 +133,35 @@ sync_changesrevision() {
     fi
 }
 
+# Record which revision of which package this run released into the staging
+# project. Subsequent jobs use this to delete only the snapshot this pipeline is
+# responsible for.
+record_released_package() {
+    local package=$1 srcmd5
+    srcmd5=$(get_package_srcmd5 "$staging_project" "$package") || srcmd5=""
+    if [[ -z $srcmd5 ]]; then
+        warn "Could not determine the revision of '$staging_project/$package'; it will not be cleaned up automatically"
+        return 0
+    fi
+    log-info "Released '$staging_project/$package' at revision '$srcmd5'"
+    echo "$staging_project $package $srcmd5" >> "$staging_manifest"
+}
+
+delete_released_packages() {
+    log-info "Deleting the packages this run released again"
+    delete_packages_from_staging_manifest "$staging_manifest"
+    rm -f "$staging_manifest"
+}
+
 create_devel_openqa_snapshot() {
     local auto_submit_packages staged_packages dst_rev
     auto_submit_packages=$(list_packages "$dst_project")
-    staged_packages=$(list_packages "$staging_project") || true # osc ls returns non-zero return code for empty projects
+    # A failure of 'osc ls' must not be mistaken for an empty project, otherwise
+    # we would release over a snapshot another pipeline is still testing.
+    if ! staged_packages=$(list_packages "$staging_project"); then
+        warn "Failed to list packages in '$staging_project'; not releasing anything to avoid overriding a snapshot of a concurrent pipeline"
+        return 1
+    fi
     if [[ $staged_packages ]]; then
         echo "+++ NOTE+++ Only triggering tests from $src_project (not overriding $staging_project and doing a submission) because $staging_project still contains packages. You might need to do a manual cleanup if no other pipeline is running. Packages: $staged_packages" \
             | tee job_post_skip_submission
@@ -148,7 +176,10 @@ create_devel_openqa_snapshot() {
         state=$($osc results -r openSUSE_Tumbleweed -a x86_64 --no-multibuild "$src_project" "$package")
         if grep -q -v 'succeeded\|disabled' <<< "$state"; then
             echo -e "Package $package is not yet ready for release\n$state" | tee job_post_skip_submission
-            delete_packages_from_obs_project "$staging_project"
+            delete_released_packages
+            # The staging project has just been emptied again so tests must not
+            # be pointed to it
+            staging_project=$src_project
             return
         fi
         dst_rev=$(last_revision "$dst_project" "$package" "$dst_project")
@@ -160,6 +191,7 @@ create_devel_openqa_snapshot() {
         fi
         sync_changesrevision "$src_project" "$package" "$dst_rev"
         create_snapshots "$package"
+        record_released_package "$package"
     done
     log-info "Wait until all packages are published under $staging_project"
     $osc prjresults --watch --xml -r openSUSE_Tumbleweed -a x86_64 "$staging_project"

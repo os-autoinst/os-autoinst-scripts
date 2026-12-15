@@ -2,7 +2,7 @@
 
 source test/init
 
-plan tests 29
+plan tests 33
 
 source ./_common
 
@@ -121,3 +121,25 @@ try openqa-api-get "jobs/123"
 is "$rc" 0 "openqa-api-get success"
 has "$got" "--retries" "openqa-api-get enables retries by default"
 unset -f openqa-cli
+
+# get_package_srcmd5: reads the revision from the listing of the package
+mock_osc_listing() {
+    case "$1" in
+        api) printf '%s\n' '<directory name="openQA" rev="42" srcmd5="abc123" ver="5.1"></directory>' ;;
+        *) return 1 ;;
+    esac
+}
+osc=mock_osc_listing
+try get_package_srcmd5 devel:openQA:testing openQA
+is "$rc" 0 "get_package_srcmd5 success"
+is "$got" "abc123" "get_package_srcmd5 returns the srcmd5"
+
+# get_package_srcmd5: a failing 'osc api' must not be mistaken for a revision
+mock_osc_api_failure() {
+    printf '%s\n' "Request: https://api.opensuse.org/source/devel:openQA:testing/openQA" "Headers:"
+    return 1
+}
+osc=mock_osc_api_failure
+try get_package_srcmd5 devel:openQA:testing openQA
+is "$rc" 1 "get_package_srcmd5 propagates osc failure"
+is "$got" "" "get_package_srcmd5 emits no output on osc failure"

@@ -267,6 +267,37 @@ delete_packages_from_obs_project() {
     done
 }
 
+get_package_srcmd5() {
+    local obs_project=$1 package=$2 listing
+    listing=$($osc api "/source/$obs_project/$package") || return $?
+    # The listing of a package is a directory element carrying the srcmd5 which
+    # identifies the revision unambiguously (unlike the version which is reused)
+    [[ $listing =~ srcmd5=\"([^\"]*)\" ]] || return 1
+    echo "${BASH_REMATCH[1]}"
+}
+
+# Delete the packages recorded in the given manifest (lines of
+# "<project> <package> <srcmd5>"), but only as long as the project still
+# contains the revision recorded there. Staged packages are deleted by another
+# job than the one which released them so deleting unconditionally would also
+# remove the snapshot a concurrent pipeline released for its still running
+# tests.
+delete_packages_from_staging_manifest() {
+    local manifest=$1 obs_project package srcmd5 current
+    [[ -e $manifest ]] || return 0
+    while read -r obs_project package srcmd5; do
+        [[ $obs_project && $package && $srcmd5 ]] || continue
+        current=$(get_package_srcmd5 "$obs_project" "$package") || current=""
+        if [[ $current != "$srcmd5" ]]; then
+            log-warn "Not deleting '$obs_project/$package' anymore as it contains the revision '$current' instead of the released '$srcmd5'"
+            continue
+        fi
+        log-info "Deleting '$obs_project/$package' (released revision '$srcmd5')"
+        $osc rdelete -m "Cleaning up $package to allow triggering new jobs" "$obs_project" "$package" \
+            || log-warn "Failed to delete '$obs_project/$package'"
+    done < "$manifest"
+}
+
 last_revision() {
     log-debug "last_revision $*"
     local project=$1
