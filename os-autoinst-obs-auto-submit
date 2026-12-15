@@ -180,6 +180,51 @@ def last_revision(project: str, package: str, submit_target: str, osc_cmd_str: s
     return ""
 
 
+def _get_package_srcmd5(obs_project: str, package: str, osc_cmd_str: str, *, dry_run: bool) -> str:
+    """Get the revision identifying the package in the given project (empty string if unknown)."""
+    cmd = [*shlex.split(osc_cmd_str), "api", f"/source/{obs_project}/{package}"]
+    try:
+        res = run_osc_cmd(cmd, dry_run=dry_run, mutating=False)
+    except (subprocess.SubprocessError, OSError) as e:
+        log.warning("Failed to determine the revision of %s/%s: %s", obs_project, package, e)
+        return ""
+    match = re.search(r'srcmd5="([^"]+)"', res.stdout)
+    return match.group(1) if match else ""
+
+
+def _delete_staged_package(
+    osc_cmd_str: str, obs_project: str, package: str, released_srcmd5: str, *, dry_run: bool
+) -> None:
+    """Delete a submitted package from the staging project.
+
+    Only delete it while the project still contains the revision which has been
+    submitted. Otherwise a newer pipeline has already released its own snapshot
+    into the project which its still running tests depend on.
+    """
+    if not released_srcmd5:
+        log.warning("Not deleting %s from %s as its revision is unknown", package, obs_project)
+        return
+    current = _get_package_srcmd5(obs_project, package, osc_cmd_str, dry_run=dry_run)
+    if current != released_srcmd5:
+        log.warning(
+            "Not deleting %s from %s as it contains the revision '%s' instead of the submitted '%s'",
+            package,
+            obs_project,
+            current or "unknown",
+            released_srcmd5,
+        )
+        return
+    del_cmd = [
+        *shlex.split(osc_cmd_str),
+        "rdelete",
+        "-m",
+        f"Cleaning up {package} from {obs_project} for next submission",
+        obs_project,
+        package,
+    ]
+    run_osc_cmd(del_cmd, dry_run=dry_run, mutating=True)
+
+
 def get_spec_changes_in_requirements(package: str, project_dir: str) -> str:
     """Extract spec file requirement changes."""
     factory_spec = pathlib.Path(f"{package}-factory.spec")
@@ -1228,22 +1273,20 @@ def _run_submissions(  # ruff: ignore[complex-structure, too-many-branches, too-
         rc = 0
         for package in auto_submit_packages:
             os.chdir(tmpdir_path)
+            must_delete_staged = must_cleanup_staging and not no_push
+            released_srcmd5 = (
+                _get_package_srcmd5(staging_project, package, osc_cmd_str, dry_run=dry_run)
+                if must_delete_staged
+                else ""
+            )
             success = submitter.handle_auto_submit(package=package)
             if not success:
                 if package not in submitter.failed_packages:
                     submitter.failed_packages.append(package)
                 rc = 1
 
-            if must_cleanup_staging and not no_push:
-                del_cmd = [
-                    *shlex.split(osc_cmd_str),
-                    "rdelete",
-                    "-m",
-                    f"Cleaning up {package} from {staging_project} for next submission",
-                    staging_project,
-                    package,
-                ]
-                run_osc_cmd(del_cmd, dry_run=dry_run, mutating=True)
+            if must_delete_staged:
+                _delete_staged_package(osc_cmd_str, staging_project, package, released_srcmd5, dry_run=dry_run)
 
         if submitter.failed_packages:
             log.warning("Failed packages:")
@@ -1254,17 +1297,6 @@ def _run_submissions(  # ruff: ignore[complex-structure, too-many-branches, too-
             raise typer.Exit(code=rc)
 
     os.chdir(original_dir)
-
-    # Cleanup obs project
-    if (force or not pathlib.Path("job_post_skip_submission").exists()) and not no_push:
-        cleanup_cmd = ["cleanup-obs-project", "devel:openQA:testing", "I am sure"]
-        if dry_run:
-            log.info("[dry-run] Would execute: %s", " ".join(cleanup_cmd))
-        else:
-            try:
-                _run_cmd(cleanup_cmd, check=True)
-            except (subprocess.SubprocessError, OSError) as e:
-                log.warning("cleanup-obs-project failed: %s", e)
 
 
 @app.command()

@@ -598,6 +598,7 @@ def test_run_submissions_force(mocker: MockerFixture) -> None:
     mock_exists = mocker.patch("auto_submit.pathlib.Path.exists", return_value=True)
     mock_unlink = mocker.patch("auto_submit.pathlib.Path.unlink")
     mocker.patch("auto_submit._get_packages_to_submit", return_value=["pkg1"])
+    mocker.patch("auto_submit._get_package_srcmd5", return_value="md5")
     mocker.patch("auto_submit.AutoSubmitter")
 
     auto_submit._run_submissions(
@@ -661,6 +662,77 @@ def test_run_submissions_work_dir_and_no_push(
     mock_submitter.assert_called_once()
     assert mock_submitter.call_args.kwargs["no_push"] is True
     assert mock_submitter.call_args.kwargs["dir"] == work_dir.resolve()
+
+
+def test_run_submissions_keeps_packages_released_afterwards(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, mocker: MockerFixture
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    mock_submitter = mocker.patch("auto_submit.AutoSubmitter")
+    instance = mock_submitter.return_value
+    instance.handle_auto_submit.return_value = True
+    instance.failed_packages = []
+    mock_run = mocker.patch("subprocess.run")
+    mocker.patch("auto_submit._get_package_srcmd5", return_value="md5")
+
+    auto_submit._run_submissions(
+        src_project="devel:openQA",
+        dst_project="devel:openQA:tested",
+        staging_project="devel:openQA:testing",
+        submit_target="none",
+        dry_run=False,
+        force=False,
+        osc_poll_interval=2,
+        osc_build_start_poll_tries=90,
+        throttle_days=2,
+        throttle_days_leap_16=7,
+        git_user="user",
+        submit_target_extra="none",
+        packages="pkg1",
+        skip_wait_for_build=True,
+        cleanup_dir=True,
+    )
+
+    cmds = [" ".join(call.args[0]) for call in mock_run.call_args_list]
+    assert not [cmd for cmd in cmds if "cleanup-obs-project" in cmd]
+
+
+@pytest.mark.parametrize(
+    ("released_srcmd5", "current_srcmd5", "expected_deletions"),
+    [
+        ("md5", "md5", ["pkg"]),
+        ("md5", "newer", []),
+        ("", "md5", []),
+        ("md5", "", []),
+    ],
+)
+def test_delete_staged_package(
+    mocker: MockerFixture, released_srcmd5: str, current_srcmd5: str, expected_deletions: list[str]
+) -> None:
+    mock_run = mocker.patch("auto_submit.run_osc_cmd")
+    mocker.patch("auto_submit._get_package_srcmd5", return_value=current_srcmd5)
+
+    auto_submit._delete_staged_package("osc", "proj", "pkg", released_srcmd5, dry_run=False)
+
+    deletions = [call.args[0][-1] for call in mock_run.call_args_list if call.args[0][1] == "rdelete"]
+    assert deletions == expected_deletions
+
+
+def test_get_package_srcmd5(mocker: MockerFixture) -> None:
+    mocker.patch(
+        "auto_submit.run_osc_cmd",
+        return_value=subprocess.CompletedProcess([], 0, stdout='<directory name="pkg" srcmd5="abc123"></directory>'),
+    )
+    assert auto_submit._get_package_srcmd5("proj", "pkg", "osc", dry_run=False) == "abc123"
+    auto_submit.run_osc_cmd.assert_called_once_with(["osc", "api", "/source/proj/pkg"], dry_run=False, mutating=False)
+
+
+def test_get_package_srcmd5_failure(mocker: MockerFixture) -> None:
+    mocker.patch(
+        "auto_submit.run_osc_cmd",
+        side_effect=subprocess.CalledProcessError(1, "osc", stderr="HTTP Error 404: Not Found"),
+    )
+    assert not auto_submit._get_package_srcmd5("proj", "pkg", "osc", dry_run=False)
 
 
 def test_run_osc_cmd_error_logging(caplog: pytest.LogCaptureFixture, mocker: MockerFixture) -> None:
