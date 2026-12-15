@@ -374,13 +374,16 @@ The sequence is as follows:
     2. Release packages from `devel:openQA` (the source project) to
        `devel:openQA:testing` (the staging project) so we have a frozen copy of
        packages to test and submit. (Skipped if `devel:openQA:testing` is not
-       empty, indicating pending tests.)
+       empty, indicating pending tests.) The released revisions are recorded in
+       `job_post_staging_packages` so that the subsequent steps only delete
+       packages they actually own.
     3. Schedule openQA jobs to test packages in `devel:openQA:testing` (or
        `devel:openQA` if the previous step was skipped).
 2. `monitor-openqa_job`: Monitors tests triggered by `trigger-openqa_in_openqa`.
     1. Wait until tests have finished.
     2. Delete staged packages from `devel:openQA:testing` if tests failed and
-       abort further steps.
+       the jobs were actually tested against that project, and abort further
+       steps.
 3. `os-autoinst-obs-auto-submit`: Submits packages tested in previous steps to
    openSUSE Tumbleweed and Leap.
     1. Update packages in `devel:openQA:tested` based on `devel:openQA:testing`.
@@ -388,6 +391,13 @@ The sequence is as follows:
     3. Submit packages to each target (`openSUSE:Factory`, `openSUSE:Leap:…`).
         * Check out and update the corresponding Git repository if the target
           is managed in Git.
+    4. Delete each submitted package from `devel:openQA:testing` as long as it
+       still contains the submitted revision.
+
+Packages in the staging project are only ever deleted by the pipeline which
+released that very revision. This keeps the snapshot stable while its tests or
+its submission are still running. Leftovers are reported by the trigger so they
+can be cleaned up via `cleanup-obs-project`.
 
 This is meant to provide an overview. Check out the help text of the individual
 scripts for details.
