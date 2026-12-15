@@ -27,8 +27,9 @@ scenario_definitions="${scenario_definitions:-"scenario-definitions.yaml"}"
 XMLSTARLET=$(command -v xmlstarlet || true)
 [[ -n $XMLSTARLET ]] || (echo "Need xmlstarlet" >&2 && exit 1)
 
+dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=/dev/null
-. "$(dirname "$0")"/_common
+. "$dir"/_common
 
 usage() {
     cat << EOF
@@ -133,7 +134,14 @@ sync_changesrevision() {
 create_devel_openqa_snapshot() {
     local auto_submit_packages staged_packages dst_rev
     auto_submit_packages=$(list_packages "$dst_project")
-    staged_packages=$(list_packages "$staging_project") || true # osc ls returns non-zero return code for empty projects
+    # A failure of 'osc ls' must not be mistaken for an empty project, otherwise
+    # we would release over a snapshot another pipeline is still testing.
+    if ! staged_packages=$(list_packages "$staging_project"); then
+        echo "+++ NOTE+++ Only triggering tests from $src_project (not overriding $staging_project and doing a submission) as '$staging_project' cannot be listed to check whether it is still in use" \
+            | tee job_post_skip_submission
+        staging_project=$src_project
+        return
+    fi
     if [[ $staged_packages ]]; then
         echo "+++ NOTE+++ Only triggering tests from $src_project (not overriding $staging_project and doing a submission) because $staging_project still contains packages. You might need to do a manual cleanup if no other pipeline is running. Packages: $staged_packages" \
             | tee job_post_skip_submission
@@ -149,6 +157,9 @@ create_devel_openqa_snapshot() {
         if grep -q -v 'succeeded\|disabled' <<< "$state"; then
             echo -e "Package $package is not yet ready for release\n$state" | tee job_post_skip_submission
             delete_packages_from_obs_project "$staging_project"
+            # The staging project has just been emptied again so the tests must
+            # not be pointed at it
+            staging_project=$src_project
             return
         fi
         dst_rev=$(last_revision "$dst_project" "$package" "$dst_project")
