@@ -553,11 +553,23 @@ def check_commit_status_checks(context: ProjectContext, runner: CommandRunner = 
         return []
 
 
+OBS_HELPER_CONTEXT_MARKER = "obs-helper"
+
+
 def is_obs_status_check(check: dict[str, Any]) -> bool:
-    """Check if a check run or status check originates from OBS."""
+    """Check if a check run or status check was posted by the OBS SCM integration.
+
+    Repositories can publish their own status that only links to the OBS project,
+    like openQA's "continuous-integration/obs-helper". Such a status proves nothing
+    about the SCM workflow and must not count as an OBS check.
+    """
     link = str(check.get("link", ""))
     name = str(check.get("name", ""))
-    return "build.opensuse.org" in link or name.startswith("OBS") or "continuous-integration/obs-helper" in name
+    if name.startswith("OBS"):
+        return True
+    if OBS_HELPER_CONTEXT_MARKER in name:
+        return False
+    return "build.opensuse.org" in link
 
 
 def is_pr_grace_period_expired(updated_at_str: str, grace_seconds: int = 900) -> bool:
@@ -633,7 +645,7 @@ def classify_health(report: DiagnosticReport, context: ProjectContext) -> None:
         report.status = HealthStatus.MISSING_CHECKS
         report.suggested_action = (
             "No OBS status checks registered on GitHub for PR head commit after grace period. "
-            "Run with --repair-branch or --rebuild."
+            "Run with --rebuild to make OBS report the build results again."
         )
     else:
         report.status = HealthStatus.HEALTHY

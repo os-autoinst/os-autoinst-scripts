@@ -1301,9 +1301,35 @@ def test_diagnostics_check_commit_status_checks(desc: str, returncode: int, stdo
             True,
         ),
         (
-            "name with continuous-integration/obs-helper is obs check",
-            {"link": "", "name": "continuous-integration/obs-helper"},
+            "OBS workflow start status is obs check",
+            {"link": "", "name": "OBS SCM/CI Workflow Integration started"},
             True,
+        ),
+        (
+            "OBS build status of a package named obs-helper is obs check",
+            {"link": "", "name": "OBS: obs-helper - 16.0/x86_64"},
+            True,
+        ),
+        (
+            "name with continuous-integration/obs-helper is not obs check",
+            {"link": "", "name": "continuous-integration/obs-helper"},
+            False,
+        ),
+        (
+            "obs-helper status linking to the OBS project is not obs check",
+            {
+                "link": "https://build.opensuse.org/project/show/devel:openQA:GitHub:os-autoinst:openQA:PR-7982",
+                "name": "continuous-integration/obs-helper",
+            },
+            False,
+        ),
+        (
+            "check run reporting the OBS URL is not obs check",
+            {
+                "link": "https://github.com/os-autoinst/openQA/actions/runs/41998008985/job/127145882572",
+                "name": "Report OBS URL",
+            },
+            False,
         ),
         (
             "regular check is not obs check",
@@ -1401,7 +1427,37 @@ def test_diagnostics_missing_checks_classification() -> None:
     )
     sut.classify_health(report, ctx)
     assert report.status == sut.HealthStatus.MISSING_CHECKS
-    assert "--repair-branch or --rebuild" in report.suggested_action
+    assert "--rebuild" in report.suggested_action
+
+
+OPENQA_PR_7982_CHECKS = [
+    {"name": "Checklist job", "link": "https://github.com/os-autoinst/openQA/actions/runs/41998008892"},
+    {"name": "Report OBS URL", "link": "https://github.com/os-autoinst/openQA/actions/runs/41998008985"},
+    {
+        "name": "continuous-integration/obs-helper",
+        "link": "https://build.opensuse.org/project/show/devel:openQA:GitHub:os-autoinst:openQA:PR-7982",
+    },
+    {"name": "ci/circleci: api", "link": "https://circleci.com/gh/os-autoinst/openQA/15471"},
+]
+
+
+def test_diagnostics_missing_checks_classification_ignores_repo_obs_helper() -> None:
+    """A PR whose only OBS-related status is openQA's own helper lacks the OBS SCM checks."""
+    obs_checks_count = len([check for check in OPENQA_PR_7982_CHECKS if sut.is_obs_status_check(check)])
+    report = sut.DiagnosticReport(
+        project_exists=True,
+        repositories=["openSUSE_Tumbleweed", "SLE_15_SP7_Backports", "16.1", "16.0"],
+        packages=["openQA"],
+        package_files=["_service", "_branch_request"],
+        pr_head_sha="77bfa16e",
+        obs_branch_sha="77bfa16e",
+        obs_checks_count=obs_checks_count,
+        total_checks_count=len(OPENQA_PR_7982_CHECKS),
+        pr_updated_at="2020-01-01T00:00:00Z",
+    )
+    sut.classify_health(report, openqa_context())
+    assert obs_checks_count == 0
+    assert report.status == sut.HealthStatus.MISSING_CHECKS
 
 
 def test_diagnostics_format_report_displays_all_fields() -> None:
