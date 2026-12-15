@@ -192,6 +192,27 @@ def test_main_flow(
         assert pathlib.Path("job_post_skip_submission").read_text(encoding="utf8") == expected_skip_reason
 
 
+def test_main_flow_keeps_packages_of_other_pipelines(
+    mocker: MockerFixture, monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    # the trigger reported that the staging project was still in use by another pipeline
+    pathlib.Path("job_post_skip_submission").write_text("+++ NOTE+++ Only triggering tests from devel:openQA", "utf8")
+    mocker.patch("monitor_job.load_job_ids", return_value=[1])
+    mocker.patch("monitor_job.monitor_single_job", return_value=(1, "failed", "15"))
+    mock_delete = mocker.patch("monitor_job.delete_packages_from_obs_project")
+    mocker.patch("monitor_job.delete_old_comments")
+    mocker.patch("monitor_job.post_comment")
+    mocker.patch("monitor_job.OpenQA_Client")
+
+    with caplog.at_level(logging.INFO), pytest.raises(typer.Exit) as exc:
+        monitor_job.main(obs_package_name="pkg", comment_on_obs="1")
+
+    assert exc.value.exit_code == 0
+    mock_delete.assert_not_called()
+    assert "Not cleaning up 'devel:openQA:testing'" in caplog.text
+
+
 @pytest.mark.parametrize(
     ("pkg", "comment_obs"),
     [("pkg", ""), ("pkg", "1")],
