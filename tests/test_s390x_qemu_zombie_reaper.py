@@ -8,8 +8,10 @@ import importlib.machinery
 import importlib.util
 import os
 import pathlib
+import shlex
 import subprocess
 import sys
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -39,6 +41,106 @@ def test_get_running_jobs(mocker: MockerFixture) -> None:
     mock_run = mocker.patch("reaper.run_cmd")
     mock_run.return_value = '{"workers": [{"properties": {"WORKER_CLASS": "qemu_x86_64,s390zl12"}, "jobid": 123}]}'
     assert reaper.get_running_jobs("s390zl12.oqa.prg2.suse.org") == [123]
+
+
+RESTART_HOST = "s390zl13.oqa.prg2.suse.org"
+CRITICAL_MSG = f"!!! CRITICAL: Found persistent zombie processes on {RESTART_HOST}: 12345"
+FROZEN_NOW = datetime(2026, 11, 26, 9, 0, 0, tzinfo=UTC)
+FROZEN_STAMP = "2026-11-26T09:00:00Z"
+
+
+def freeze_clock(mocker: MockerFixture) -> Any:
+    mock_datetime = mocker.patch("reaper.datetime")
+    mock_datetime.now.return_value = FROZEN_NOW
+    return mock_datetime
+
+
+@pytest.mark.parametrize(
+    ("output", "expected"),
+    [
+        ('{"id": 124, "job": {"id": 101}}', None),
+        (
+            '{"errors": ["Job 101 is not finished", "No job IDs specified"]}',
+            "Job 101 is not finished No job IDs specified",
+        ),
+        ("", "no response from openqa-cli"),
+        ("Service Unavailable", "unexpected response: Service Unavailable"),
+        ("x" * 100, f"unexpected response: {'x' * 80}"),
+        ('["not", "an", "object"]', 'unexpected response: ["not", "an", "object"]'),
+    ],
+    ids=["accepted", "errors_reported", "no_output", "not_json", "not_json_truncated", "json_without_object"],
+)
+def test_restart_error(output: str, expected: str | None) -> None:
+    assert reaper.restart_error(output) == expected
+
+
+def test_restart_failed_jobs_reports_each_outcome(mocker: MockerFixture, capsys: pytest.CaptureFixture[str]) -> None:
+    mocker.patch("reaper.should_restart_job", side_effect=["failed", None, "failed", "timeout_exceeded"])
+    mocker.patch(
+        "reaper.run_cmd",
+        side_effect=['{"id": 105}', '{"errors": ["Job 103 is not finished"]}', ""],
+    )
+    reaper.restart_failed_jobs(
+        [101, 102, 103, 104], reaper.ReaperConfig(verbose=False), host=RESTART_HOST, critical_msg=CRITICAL_MSG
+    )
+    captured = capsys.readouterr().out
+    assert "Retriggering job 101..." in captured
+    assert "Retriggering job 102..." not in captured
+    assert "Could not restart job 103: Job 103 is not finished" in captured
+    assert "Could not restart job 104: no response from openqa-cli" in captured
+    assert "Restarted 1 job(s), skipped 1, failed 2." in captured
+
+
+@pytest.mark.parametrize("reboot_method", ["sysrq", "reboot"], ids=lambda method: f"method_{method}")
+def test_restart_comment_names_action_timestamp_and_result(mocker: MockerFixture, reboot_method: str) -> None:
+    mock_datetime = freeze_clock(mocker)
+    config = reaper.ReaperConfig(reboot_method=reaper.RebootMethod(reboot_method))
+    assert reaper.restart_comment(RESTART_HOST, CRITICAL_MSG, "failed", config) == (
+        f"s390x zombie reaper: hypervisor {RESTART_HOST} was rebooted ({reboot_method}, {FROZEN_STAMP}) "
+        f"after detecting: {CRITICAL_MSG}. This job had ended with result failed and was restarted automatically."
+    )
+    mock_datetime.now.assert_called_once_with(UTC)
+
+
+def test_restart_comment_truncates_critical_message(mocker: MockerFixture) -> None:
+    freeze_clock(mocker)
+    comment = reaper.restart_comment(RESTART_HOST, "x" * 500, "incomplete", reaper.ReaperConfig())
+    assert comment == (
+        f"s390x zombie reaper: hypervisor {RESTART_HOST} was rebooted (sysrq, {FROZEN_STAMP}) after detecting: "
+        f"{'x' * 200}. This job had ended with result incomplete and was restarted automatically."
+    )
+
+
+def test_restart_failed_jobs_posts_comment_as_one_argument(mocker: MockerFixture) -> None:
+    freeze_clock(mocker)
+    mocker.patch("reaper.should_restart_job", return_value="failed")
+    mock_run_cmd = mocker.patch("reaper.run_cmd", return_value='{"id": 105}')
+    reaper.restart_failed_jobs([101], reaper.ReaperConfig(verbose=False), host=RESTART_HOST, critical_msg=CRITICAL_MSG)
+    assert shlex.split(mock_run_cmd.call_args.args[0]) == [
+        "openqa-cli",
+        "api",
+        "--osd",
+        "-X",
+        "POST",
+        "jobs/101/restart",
+        f"comment={reaper.restart_comment(RESTART_HOST, CRITICAL_MSG, 'failed', reaper.ReaperConfig())}",
+    ]
+    assert mock_run_cmd.call_args.kwargs == {"verbose": False, "timeout": 60}
+
+
+def test_restart_failed_jobs_dry_run_prints_comment_and_counts_nothing(
+    mocker: MockerFixture, capsys: pytest.CaptureFixture[str]
+) -> None:
+    freeze_clock(mocker)
+    mock_run_cmd = mocker.patch("reaper.run_cmd")
+    mocker.patch("reaper.should_restart_job", return_value="failed")
+    reaper.restart_failed_jobs([101], reaper.ReaperConfig(dry_run=True), host=RESTART_HOST, critical_msg=CRITICAL_MSG)
+    captured = capsys.readouterr().out
+    assert "[DRY-RUN] Would execute: openqa-cli api --osd -X POST jobs/101/restart" in captured
+    posted_comment = reaper.restart_comment(RESTART_HOST, CRITICAL_MSG, "failed", reaper.ReaperConfig())
+    assert f"comment={posted_comment}" in captured
+    assert "Restarted 0 job(s), skipped 0, failed 0." in captured
+    mock_run_cmd.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -98,13 +200,13 @@ def test_trigger_actions(
     expected_calls: list[str],
     expected_cmd: str | None,
 ) -> None:
-    mock_run_cmd = mocker.patch("reaper.run_cmd")
+    mock_run_cmd = mocker.patch("reaper.run_cmd", return_value='{"id": 124}')
     mocker.patch("reaper.wait_for_host", return_value=True)
     mocker.patch("time.sleep")
-    mocker.patch("reaper.should_restart_job", return_value=True)
+    mocker.patch("reaper.should_restart_job", return_value="failed")
     method = reaper.RebootMethod(reboot_method)
     config = reaper.ReaperConfig(dry_run=dry_run, verbose=False, reboot_method=method)
-    reaper.trigger_actions("s390zl12.oqa.prg2.suse.org", jobs, config)
+    reaper.trigger_actions("s390zl12.oqa.prg2.suse.org", jobs, config, critical_msg=CRITICAL_MSG)
     captured = capsys.readouterr().out
     for expected in expected_calls:
         assert expected in captured
@@ -169,10 +271,10 @@ def test_trigger_actions_custom_limits(
     mocker: MockerFixture,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    mocker.patch("reaper.run_cmd")
+    mocker.patch("reaper.run_cmd", return_value='{"id": 124}')
     mock_wait = mocker.patch("reaper.wait_for_host", return_value=True)
     mock_sleep = mocker.patch("time.sleep")
-    mocker.patch("reaper.should_restart_job", return_value=True)
+    mocker.patch("reaper.should_restart_job", return_value="failed")
 
     config = reaper.ReaperConfig(
         dry_run=False,
@@ -184,6 +286,7 @@ def test_trigger_actions_custom_limits(
         "s390zl12.oqa.prg2.suse.org",
         [123],
         config,
+        critical_msg=CRITICAL_MSG,
     )
     captured = capsys.readouterr().out
     assert "Waiting 1 minutes for host stability before restarting jobs..." in captured
@@ -610,8 +713,8 @@ def test_hmc_session_request_http_error_raises(mocker: MockerFixture) -> None:
 def test_trigger_actions_dry_run_mentions_hmc_fallback(
     mocker: MockerFixture, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    mocker.patch("reaper.should_restart_job", return_value=False)
-    reaper.trigger_actions(HOST, [123], reaper.ReaperConfig(dry_run=True))
+    mocker.patch("reaper.should_restart_job", return_value=None)
+    reaper.trigger_actions(HOST, [123], reaper.ReaperConfig(dry_run=True), critical_msg=CRITICAL_MSG)
     assert f"[DRY-RUN] Would force reset and load {HOST} via HMC if it stays unresponsive." in capsys.readouterr().out
 
 
@@ -675,14 +778,15 @@ def test_handle_host_unreachable_past_deadline_recovers_via_hmc_without_ssh_rebo
 ) -> None:
     mocker.patch("reaper.run_ssh", side_effect=reaper.HostUnreachableError(HOST))
     mocker.patch("time.sleep")
-    mocker.patch("reaper.should_restart_job", return_value=True)
+    mocker.patch("reaper.should_restart_job", return_value="failed")
+    freeze_clock(mocker)
     mock_wait = mocker.patch("reaper.wait_for_host", side_effect=[False, True])
     mock_hmc = mocker.patch("reaper.hmc_force_reboot", return_value=True)
     mock_run_cmd = mocker.patch(
         "reaper.run_cmd",
         side_effect=[
             '{"workers": [{"properties": {"WORKER_CLASS": "qemu_s390x,s390zl13"}, "jobid": 123}]}',
-            "",
+            '{"id": 124}',
         ],
     )
     reaper.handle_host(HOST, reaper.ReaperConfig(verbose=False))
@@ -692,8 +796,15 @@ def test_handle_host_unreachable_past_deadline_recovers_via_hmc_without_ssh_rebo
     assert "sysrq" not in captured
     mock_hmc.assert_called_once_with(HOST, mocker.ANY)
     assert mock_wait.call_count == 2
+    expected_comment = (
+        f"s390x zombie reaper: hypervisor {HOST} was rebooted (sysrq, {FROZEN_STAMP}) after detecting: "
+        f"!!! CRITICAL: {HOST} is unreachable over SSH. This job had ended with result failed and was "
+        "restarted automatically."
+    )
     assert mock_run_cmd.call_args_list[-1] == mocker.call(
-        "openqa-cli api --osd -X POST jobs/123/restart", verbose=False, timeout=60
+        shlex.join(["openqa-cli", "api", "--osd", "-X", "POST", "jobs/123/restart", f"comment={expected_comment}"]),
+        verbose=False,
+        timeout=60,
     )
 
 
@@ -701,7 +812,7 @@ def test_trigger_actions_host_down_without_jobs_still_recovers_via_hmc(mocker: M
     mock_run_cmd = mocker.patch("reaper.run_cmd")
     mock_wait = mocker.patch("reaper.wait_for_host", return_value=True)
     mock_hmc = mocker.patch("reaper.hmc_force_reboot", return_value=True)
-    reaper.trigger_actions(HOST, [], reaper.ReaperConfig(dry_run=False), host_down=True)
+    reaper.trigger_actions(HOST, [], reaper.ReaperConfig(dry_run=False), critical_msg=CRITICAL_MSG, host_down=True)
     mock_run_cmd.assert_not_called()
     mock_hmc.assert_called_once_with(HOST, mocker.ANY)
     mock_wait.assert_called_once()
@@ -712,7 +823,7 @@ def test_trigger_actions_records_reboot_in_state_file(mocker: MockerFixture, tmp
     mocker.patch("time.time", return_value=1234.5)
     state_file = tmp_path / "state.json"
     config = reaper.ReaperConfig(dry_run=False, state_file=state_file)
-    reaper.trigger_actions(HOST, [], config)
+    reaper.trigger_actions(HOST, [], config, critical_msg=CRITICAL_MSG)
     assert reaper.read_reboot_state(config) == {HOST: 1234.5}
 
 
@@ -941,17 +1052,17 @@ def test_reap_missing_explicit_env_file_is_rejected(mocker: MockerFixture, tmp_p
 @pytest.mark.parametrize(
     ("job_data", "expected"),
     [
-        ({"state": "done", "result": "failed", "clone_id": None}, True),
-        ({"state": "done", "result": "incomplete", "clone_id": None}, True),
-        ({"state": "done", "result": "parallel_failed", "clone_id": None}, True),
-        ({"state": "done", "result": "timeout_exceeded", "clone_id": None}, True),
-        ({"state": "running", "result": "none", "clone_id": None}, False),
-        ({"state": "scheduled", "result": "none", "clone_id": None}, False),
-        ({"state": "done", "result": "passed", "clone_id": None}, False),
-        ({"state": "done", "result": "softfailed", "clone_id": None}, False),
-        ({"state": "done", "result": "user_cancelled", "clone_id": None}, False),
-        ({"state": "done", "result": "failed", "clone_id": 456}, False),
-        (None, False),
+        ({"state": "done", "result": "failed", "clone_id": None}, "failed"),
+        ({"state": "done", "result": "incomplete", "clone_id": None}, "incomplete"),
+        ({"state": "done", "result": "parallel_failed", "clone_id": None}, "parallel_failed"),
+        ({"state": "done", "result": "timeout_exceeded", "clone_id": None}, "timeout_exceeded"),
+        ({"state": "running", "result": "none", "clone_id": None}, None),
+        ({"state": "scheduled", "result": "none", "clone_id": None}, None),
+        ({"state": "done", "result": "passed", "clone_id": None}, None),
+        ({"state": "done", "result": "softfailed", "clone_id": None}, None),
+        ({"state": "done", "result": "user_cancelled", "clone_id": None}, None),
+        ({"state": "done", "result": "failed", "clone_id": 456}, None),
+        (None, None),
     ],
     ids=[
         "done_and_failed_without_clone",
@@ -967,9 +1078,9 @@ def test_reap_missing_explicit_env_file_is_rejected(mocker: MockerFixture, tmp_p
         "unretrievable_job",
     ],
 )
-def test_should_restart_job(mocker: MockerFixture, job_data: dict[str, Any] | None, expected: bool) -> None:
+def test_should_restart_job(mocker: MockerFixture, job_data: dict[str, Any] | None, expected: str | None) -> None:
     mocker.patch("reaper.get_job_info", return_value=job_data)
-    assert reaper.should_restart_job(123) is expected
+    assert reaper.should_restart_job(123) == expected
 
 
 @pytest.mark.parametrize(
@@ -994,9 +1105,9 @@ def test_trigger_actions_skips_non_failed_job(
     mock_run_cmd = mocker.patch("reaper.run_cmd")
     mocker.patch("reaper.wait_for_host", return_value=True)
     mocker.patch("time.sleep")
-    mocker.patch("reaper.should_restart_job", return_value=False)
+    mocker.patch("reaper.should_restart_job", return_value=None)
     config = reaper.ReaperConfig(dry_run=False, verbose=False)
-    reaper.trigger_actions("s390zl12.oqa.prg2.suse.org", [123], config)
+    reaper.trigger_actions("s390zl12.oqa.prg2.suse.org", [123], config, critical_msg=CRITICAL_MSG)
     captured = capsys.readouterr().out
     assert "Retriggering job 123..." not in captured
     mock_run_cmd.assert_called_once_with(
