@@ -72,7 +72,7 @@ main() {
         if [[ $rc != 0 ]]; then
             # clean staging project in case the snapshot creation failed so we don't leave the staging project in an intermediate state
             # note: This is best-effort as it might fail as well if the problem is OBS being down (for long enough so retries didn't help).
-            cleanup-obs-project "$staging_project" 'I am sure'
+            cleanup-obs-project --force "$staging_project"
             return "$rc"
         fi
     fi
