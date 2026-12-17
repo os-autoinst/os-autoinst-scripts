@@ -1191,6 +1191,21 @@ def test_investigate_default_input_budget_caps_prompt(mocker: MockerFixture) -> 
     assert len(prompt) <= llm_investigate.DEFAULT_INPUT_TOKENS * llm_investigate.CHARS_PER_TOKEN
 
 
+def test_default_input_budget_covers_the_largest_production_prompt() -> None:
+    largest_production_prompt_chars = 76558
+    names = {name for _, name, _, _ in string.Formatter().parse(llm_investigate.INTRO_TEMPLATE) if name}
+    fields = dict.fromkeys(names, "") | {
+        "commits_section": "",
+        "prompt_extension_text": "",
+        "analysis": "a\n" * (largest_production_prompt_chars // 2),
+    }
+    opts = llm_investigate.Options("u", "m", None, 1, 100, 500, 100, 20, context_tokens=0)
+
+    fitted = llm_investigate._fit_context(fields, opts)
+
+    assert fitted["analysis"] == fields["analysis"]
+
+
 def test_cap_line_lengths_shortens_only_long_lines() -> None:
     text = "short\n" + "x" * 10 + "\n"
 
