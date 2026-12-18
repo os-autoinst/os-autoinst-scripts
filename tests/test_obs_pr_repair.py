@@ -890,16 +890,34 @@ def test_recreate_project_auto_confirm() -> None:
 
     def fake_runner(cmd: Sequence[str]) -> subprocess.CompletedProcess[str]:
         calls.append(list(cmd))
+        if cmd[1:3] == ["pr", "view"]:
+            return make_completed_process(returncode=0, stdout="OPEN")
         return make_completed_process(returncode=0)
 
-    with patch.object(sut, "repair_after_cycle", return_value=True) as mock_repair:
+    with (
+        patch.object(sut, "cycle_pr", return_value=True) as mock_cycle,
+        patch.object(sut, "repair_after_cycle", return_value=True) as mock_repair,
+    ):
         success = sut.recreate_project(ctx, auto_confirm=True, runner=fake_runner)
     assert success is True
+    assert mock_cycle.called
     assert mock_repair.called
-    assert calls[0][:3] == ["osc", "rdelete", "-r"]
-    assert calls[0][-1] == ctx.obs_project
-    assert calls[1] == ["gh", "pr", "close", "123", "--repo", "os-autoinst/openQA"]
-    assert calls[2] == ["gh", "pr", "reopen", "123", "--repo", "os-autoinst/openQA"]
+    assert calls[0][:3] == ["gh", "pr", "view"]
+    assert calls[1][:3] == ["osc", "rdelete", "-r"]
+    assert calls[1][-1] == ctx.obs_project
+
+
+def test_recreate_project_aborts_when_the_pr_state_is_unknown() -> None:
+    ctx = openqa_context()
+    runner = MagicMock(return_value=make_completed_process(returncode=1, stderr="gh offline"))
+    with (
+        patch.object(sut, "cycle_pr") as mock_cycle,
+        patch.object(sut, "repair_after_cycle") as mock_repair,
+    ):
+        assert sut.recreate_project(ctx, auto_confirm=True, runner=runner) is False
+    assert not mock_cycle.called
+    assert not mock_repair.called
+    assert [call.args[0][:3] for call in runner.call_args_list] == [["gh", "pr", "view"]]
 
 
 def test_repair_branch() -> None:
@@ -960,6 +978,148 @@ def test_main_multiple_actions_error() -> None:
     exit_code = sut.main(["--recreate", "--rebuild", "--skip-auth-check"])
     assert exit_code == 1
     assert sut.main(["--configure-repos", "--rebuild", "--skip-auth-check"]) == 1
+    assert sut.main(["--retrigger-workflow", "--rebuild", "--skip-auth-check"]) == 1
+
+
+def make_cycle_runner(states: Sequence[str], reopen_results: Sequence[bool]) -> MagicMock:
+    """Answer PR state questions from states and reopen attempts from reopen_results."""
+    state_iter, result_iter = iter(states), iter(reopen_results)
+
+    def fake_runner(command: Sequence[str]) -> subprocess.CompletedProcess[str]:
+        if command[2] == "view":
+            state = next(state_iter, "")
+            return make_completed_process(returncode=0 if state else 1, stdout=state, stderr="boom")
+        if command[1] == "api" or command[2] == "close":
+            return make_completed_process(returncode=0)
+        failed = not next(result_iter, True)
+        return make_completed_process(returncode=1 if failed else 0, stderr="boom")
+
+    return MagicMock(side_effect=fake_runner)
+
+
+def test_cycle_pr_closes_and_reopens() -> None:
+    runner = make_cycle_runner(["OPEN", "CLOSED", "OPEN"], [True])
+    assert sut.cycle_pr(openqa_context(), runner=runner) is True
+    commands = [call.args[0] for call in runner.call_args_list]
+    assert commands[0] == [
+        "gh",
+        "pr",
+        "view",
+        "7985",
+        "--repo",
+        "os-autoinst/openQA",
+        "--json",
+        "state",
+        "--jq",
+        ".state",
+    ]
+    assert commands[1] == ["gh", "pr", "close", "7985", "--repo", "os-autoinst/openQA"]
+    assert [call.args[0][2] for call in runner.call_args_list[2:]] == ["view", "reopen", "view"]
+
+
+@pytest.mark.parametrize(
+    ("desc", "states", "reopen_results", "expected_success", "expected_reopens"),
+    [
+        ("reopen failure is retried once", ["OPEN", "CLOSED", "CLOSED", "OPEN"], [False, True], True, 2),
+        ("reopen never converging reports failure", ["OPEN", "CLOSED", "CLOSED", "CLOSED"], [False, False], False, 2),
+        ("unreadable state does not close anything", [""], [True], False, 0),
+        ("reopen never reporting an open PR fails", ["OPEN", "CLOSED", "CLOSED", "CLOSED"], [True, True], False, 2),
+    ],
+)
+def test_cycle_pr_failures(
+    desc: str,
+    states: Sequence[str],
+    reopen_results: Sequence[bool],
+    *,
+    expected_success: bool,
+    expected_reopens: int,
+) -> None:
+    runner = make_cycle_runner(states, reopen_results)
+    assert sut.cycle_pr(openqa_context(), runner=runner) is expected_success, desc
+    reopens = len([call for call in runner.call_args_list if call.args[0][2] == "reopen"])
+    assert reopens == expected_reopens, desc
+    if expected_reopens == 0:
+        assert [call.args[0][2] for call in runner.call_args_list] == ["view"]
+
+
+def test_cycle_pr_close_failure_aborts() -> None:
+    def fake_runner(command: Sequence[str]) -> subprocess.CompletedProcess[str]:
+        if command[2] == "view":
+            return make_completed_process(returncode=0, stdout="OPEN")
+        return make_completed_process(returncode=1, stderr="boom")
+
+    runner = MagicMock(side_effect=fake_runner)
+    assert sut.cycle_pr(openqa_context(), runner=runner) is False
+    assert [call.args[0][2] for call in runner.call_args_list] == ["view", "close"]
+
+
+def test_cycle_pr_falls_back_to_the_rest_api() -> None:
+    runner = make_cycle_runner(["OPEN", "CLOSED", "CLOSED", "CLOSED", "OPEN"], [False, False])
+    assert sut.cycle_pr(openqa_context(), runner=runner) is True
+    commands = [call.args[0][:5] for call in runner.call_args_list]
+    assert ["gh", "api", "-X", "PATCH", "repos/os-autoinst/openQA/pulls/7985"] in commands
+
+
+def test_cycle_pr_merged_pr_is_not_touched() -> None:
+    runner = MagicMock(return_value=make_completed_process(returncode=0, stdout="MERGED"))
+    assert sut.cycle_pr(openqa_context(), runner=runner) is False
+    assert [call.args[0][2] for call in runner.call_args_list] == ["view"]
+
+
+def test_cycle_pr_reopens_an_already_closed_pr() -> None:
+    runner = make_cycle_runner(["CLOSED", "CLOSED", "OPEN"], [True])
+    assert sut.cycle_pr(openqa_context(), runner=runner) is True
+    assert [call.args[0][2] for call in runner.call_args_list] == ["view", "view", "reopen", "view"]
+
+
+@pytest.mark.parametrize(
+    ("desc", "cycled", "state", "cycles_left", "expected"),
+    [
+        ("open PR within cooldown is skipped", True, "OPEN", 3, False),
+        ("merged PR is skipped", False, "MERGED", 3, False),
+        ("unreadable state is skipped", False, "", 3, False),
+        ("exhausted budget is skipped", False, "OPEN", 0, False),
+        ("open PR with budget left may cycle", False, "OPEN", 3, True),
+        ("closed PR with budget left may be reopened", False, "CLOSED", 1, True),
+    ],
+)
+def test_may_cycle(desc: str, *, cycled: bool, state: str, cycles_left: int, expected: bool) -> None:
+    options = argparse.Namespace(cycles_left=cycles_left)
+    with (
+        patch.object(sut, "was_cycled_recently", return_value=cycled),
+        patch.object(sut, "fetch_pr_state", return_value=state),
+    ):
+        assert sut.may_cycle(openqa_context(), options) is expected, desc
+    assert options.cycles_left == (cycles_left - 1 if expected else cycles_left), desc
+
+
+def test_take_cycle_budget() -> None:
+    options = argparse.Namespace()
+    assert [sut.take_cycle_budget(options) for _ in range(sut.MAX_CYCLES_PER_SWEEP + 1)] == [
+        *[True] * sut.MAX_CYCLES_PER_SWEEP,
+        False,
+    ]
+
+
+@pytest.mark.parametrize(
+    ("desc", "stdout", "returncode", "expected"),
+    [
+        ("cycle within the cooldown counts", datetime.now(UTC).isoformat().replace("+00:00", "Z"), 0, True),
+        ("cycle older than the cooldown does not count", "2020-01-01T00:00:00Z", 0, False),
+        ("timezone naive cycle date counts", datetime.now(UTC).replace(tzinfo=None).isoformat(), 0, True),
+        ("no cycle events does not count", "null", 0, False),
+        ("unreadable timeline counts as a cycle", "", 1, True),
+        ("invalid timestamp counts as a cycle", "not-a-date", 0, True),
+        ("newest page decides across pages", "2020-01-01T00:00:00Z\n2020-06-01T00:00:00Z", 0, False),
+        ("null page does not hide a recent cycle", f"null\n{datetime.now(UTC).isoformat()}", 0, True),
+    ],
+)
+def test_was_cycled_recently(desc: str, stdout: str, returncode: int, *, expected: bool) -> None:
+    runner = MagicMock(return_value=make_completed_process(returncode=returncode, stdout=stdout))
+    assert sut.was_cycled_recently(openqa_context(), runner=runner) is expected, desc
+    command = runner.call_args.args[0]
+    assert command[2] == "--paginate"
+    assert command[3].endswith("/issues/7985/timeline?per_page=100")
 
 
 def test_main_exception_returns_one() -> None:
@@ -1145,6 +1305,10 @@ def test_main_dispatch_flows() -> None:
         assert sut.main([*base_args, "--rebuild"]) == 0
         assert mock_reb.called
 
+    with patch.object(sut, "cycle_pr", return_value=True) as mock_cycle:
+        assert sut.main([*base_args, "--retrigger-workflow"]) == 0
+        assert mock_cycle.called
+
     healthy_report = sut.DiagnosticReport(
         project_exists=True,
         repositories=["TW"],
@@ -1301,9 +1465,35 @@ def test_diagnostics_check_commit_status_checks(desc: str, returncode: int, stdo
             True,
         ),
         (
-            "name with continuous-integration/obs-helper is obs check",
-            {"link": "", "name": "continuous-integration/obs-helper"},
+            "OBS workflow start status is obs check",
+            {"link": "", "name": "OBS SCM/CI Workflow Integration started"},
             True,
+        ),
+        (
+            "OBS build status of a package named obs-helper is obs check",
+            {"link": "", "name": "OBS: obs-helper - 16.0/x86_64"},
+            True,
+        ),
+        (
+            "name with continuous-integration/obs-helper is not obs check",
+            {"link": "", "name": "continuous-integration/obs-helper"},
+            False,
+        ),
+        (
+            "obs-helper status linking to the OBS project is not obs check",
+            {
+                "link": "https://build.opensuse.org/project/show/devel:openQA:GitHub:os-autoinst:openQA:PR-7982",
+                "name": "continuous-integration/obs-helper",
+            },
+            False,
+        ),
+        (
+            "check run reporting the OBS URL is not obs check",
+            {
+                "link": "https://github.com/os-autoinst/openQA/actions/runs/41998008985/job/127145882572",
+                "name": "Report OBS URL",
+            },
+            False,
         ),
         (
             "regular check is not obs check",
@@ -1401,7 +1591,37 @@ def test_diagnostics_missing_checks_classification() -> None:
     )
     sut.classify_health(report, ctx)
     assert report.status == sut.HealthStatus.MISSING_CHECKS
-    assert "--repair-branch or --rebuild" in report.suggested_action
+    assert "--retrigger-workflow" in report.suggested_action
+
+
+OPENQA_PR_7982_CHECKS = [
+    {"name": "Checklist job", "link": "https://github.com/os-autoinst/openQA/actions/runs/41998008892"},
+    {"name": "Report OBS URL", "link": "https://github.com/os-autoinst/openQA/actions/runs/41998008985"},
+    {
+        "name": "continuous-integration/obs-helper",
+        "link": "https://build.opensuse.org/project/show/devel:openQA:GitHub:os-autoinst:openQA:PR-7982",
+    },
+    {"name": "ci/circleci: api", "link": "https://circleci.com/gh/os-autoinst/openQA/15471"},
+]
+
+
+def test_diagnostics_missing_checks_classification_ignores_repo_obs_helper() -> None:
+    """A PR whose only OBS-related status is openQA's own helper lacks the OBS SCM checks."""
+    obs_checks_count = len([check for check in OPENQA_PR_7982_CHECKS if sut.is_obs_status_check(check)])
+    report = sut.DiagnosticReport(
+        project_exists=True,
+        repositories=["openSUSE_Tumbleweed", "SLE_15_SP7_Backports", "16.1", "16.0"],
+        packages=["openQA"],
+        package_files=["_service", "_branch_request"],
+        pr_head_sha="77bfa16e",
+        obs_branch_sha="77bfa16e",
+        obs_checks_count=obs_checks_count,
+        total_checks_count=len(OPENQA_PR_7982_CHECKS),
+        pr_updated_at="2020-01-01T00:00:00Z",
+    )
+    sut.classify_health(report, openqa_context())
+    assert obs_checks_count == 0
+    assert report.status == sut.HealthStatus.MISSING_CHECKS
 
 
 def test_diagnostics_format_report_displays_all_fields() -> None:
@@ -1494,10 +1714,10 @@ def test_diagnostics_fetch_repo_workflow(desc: str, returncode: int, stdout: str
             True,
         ),
         (
-            "missing checks dry run returns rebuild_project",
+            "missing checks dry run returns cycle_pr",
             sut.HealthStatus.MISSING_CHECKS,
             True,
-            ["rebuild_project"],
+            ["cycle_pr"],
             True,
         ),
         (
@@ -1598,11 +1818,51 @@ def test_auto_repair_stale_sha_live_execution() -> None:
 def test_auto_repair_missing_checks_live_execution() -> None:
     ctx = openqa_context()
     report = sut.DiagnosticReport(project_exists=True, status=sut.HealthStatus.MISSING_CHECKS)
-    with patch.object(sut, "rebuild_project", return_value=True) as mock_reb:
+    with (
+        patch.object(sut, "fetch_pr_state", return_value="OPEN"),
+        patch.object(sut, "was_cycled_recently", return_value=False),
+        patch.object(sut, "cycle_pr", return_value=True) as mock_cycle,
+    ):
         success, actions = sut.auto_repair(ctx, report, dry_run=False)
         assert success is True
-        assert actions == ["rebuild_project"]
-        assert mock_reb.called
+        assert actions == ["cycle_pr"]
+        assert mock_cycle.called
+
+
+@pytest.mark.parametrize(
+    ("desc", "state", "cycle_ok", "expected_actions"),
+    [
+        ("closed PR is reopened for reporting", "CLOSED", True, ["cycle_pr"]),
+        ("failed reopen reports no repair", "CLOSED", False, []),
+    ],
+)
+def test_auto_repair_missing_checks_reopens_a_closed_pr(
+    desc: str, state: str, *, cycle_ok: bool, expected_actions: list[str]
+) -> None:
+    ctx = openqa_context()
+    report = sut.DiagnosticReport(project_exists=True, status=sut.HealthStatus.MISSING_CHECKS)
+    with (
+        patch.object(sut, "fetch_pr_state", return_value=state),
+        patch.object(sut, "cycle_pr", return_value=cycle_ok),
+        patch.object(sut, "was_cycled_recently", return_value=True),
+    ):
+        success, actions = sut.auto_repair(ctx, report, dry_run=False)
+    assert success is cycle_ok, desc
+    assert actions == expected_actions, desc
+
+
+def test_auto_repair_missing_checks_skips_recent_cycle() -> None:
+    ctx = openqa_context()
+    report = sut.DiagnosticReport(project_exists=True, status=sut.HealthStatus.MISSING_CHECKS)
+    with (
+        patch.object(sut, "fetch_pr_state", return_value="OPEN"),
+        patch.object(sut, "was_cycled_recently", return_value=True),
+        patch.object(sut, "cycle_pr") as mock_cycle,
+    ):
+        success, actions = sut.auto_repair(ctx, report, dry_run=False)
+        assert success is True
+        assert actions == []
+        assert not mock_cycle.called
 
 
 @pytest.mark.parametrize(
@@ -1846,6 +2106,21 @@ def test_fetch_open_prs(desc: str, returncode: int, stdout: str, expected: list[
     assert sut.fetch_open_prs("os-autoinst/openQA", runner=runner) == expected, desc
 
 
+def test_fetch_open_prs_warns_when_gh_fails(caplog: pytest.LogCaptureFixture) -> None:
+    runner = MagicMock(return_value=make_completed_process(returncode=1, stderr="search query rejected"))
+    with caplog.at_level("WARNING"):
+        assert sut.fetch_open_prs("os-autoinst/openQA", runner=runner) == []
+    assert "search query rejected" in caplog.text
+
+
+def test_fetch_open_prs_requests_oldest_first() -> None:
+    runner = MagicMock(return_value=make_completed_process(returncode=0, stdout="[]"))
+    sut.fetch_open_prs("os-autoinst/openQA", runner=runner)
+    cmd = runner.call_args.args[0]
+    assert cmd[cmd.index("--search") + 1] == "sort:created-asc"
+    assert cmd[cmd.index("--limit") + 1] == "100"
+
+
 def test_sweep_pr_context_failure() -> None:
     options = argparse.Namespace(auto_repair=False, comment=False, dry_run=False)
     runner = MagicMock(return_value=make_completed_process(returncode=1, stderr="fail"))
@@ -1866,6 +2141,20 @@ def test_sweep_pr_healthy_flow() -> None:
         status = sut.sweep_pr("os-autoinst/openQA", 7985, options)
         assert status == sut.HealthStatus.HEALTHY
         assert not mock_repair.called
+
+
+def test_sweep_pr_skips_cycle_when_budget_is_used_up() -> None:
+    options = argparse.Namespace(auto_repair=True, comment=False, dry_run=False, cycles_left=0)
+    ctx = openqa_context()
+    report = sut.DiagnosticReport(project_exists=True, status=sut.HealthStatus.MISSING_CHECKS)
+    with (
+        patch.object(sut, "resolve_context", return_value=ctx),
+        patch.object(sut, "diagnose", return_value=report),
+        patch.object(sut, "auto_repair") as mock_repair,
+    ):
+        status = sut.sweep_pr("os-autoinst/openQA", 7985, options)
+    assert status == sut.HealthStatus.MISSING_CHECKS
+    assert not mock_repair.called
 
 
 def test_sweep_pr_unhealthy_with_auto_repair_and_comment() -> None:
@@ -1991,6 +2280,8 @@ def test_recreate_project_confirm_yes_and_rdelete_warning(monkeypatch: pytest.Mo
     def fake_runner(cmd: Sequence[str]) -> subprocess.CompletedProcess[str]:
         if cmd[1] == "rdelete":
             return make_completed_process(returncode=1, stderr="Server 500 internal error")
+        if cmd[1:3] == ["pr", "view"]:
+            return make_completed_process(returncode=0, stdout="OPEN")
         return make_completed_process(returncode=0)
 
     with patch.object(sut, "repair_after_cycle", return_value=True):
