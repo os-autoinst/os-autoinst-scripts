@@ -259,11 +259,12 @@ list_packages() {
 delete_packages_from_obs_project() {
     log-info "delete_packages_from_obs_project()"
     local obs_project=$1
+    local reason=${2:-${BUILD_TAG:-manual}}
     local packages
     packages=$(list_packages "$obs_project") || true # osc ls returns non-zero return code for empty projects
     for package in $packages; do
         log-info "Deleting $package from $obs_project"
-        $osc rdelete -m "Cleaning up $package to allow triggering new jobs" "$obs_project" "$package"
+        $osc rdelete -m "Cleaning up $package to allow triggering new jobs ($reason)" "$obs_project" "$package"
     done
 }
 

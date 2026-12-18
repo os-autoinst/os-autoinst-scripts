@@ -389,6 +389,12 @@ The sequence is as follows:
         * Check out and update the corresponding Git repository if the target
           is managed in Git.
 
+`cleanup-obs-project` deletes all packages of a project except `-test` ones and
+requires `--force`; without it the script lists the packages it would delete and
+exits. Each delete comment carries the Jenkins build tag, or
+`cleanup-obs-project` when the script itself deletes, so an OBS access log names
+the run behind a deletion.
+
 This is meant to provide an overview. Check out the help text of the individual
 scripts for details.
 

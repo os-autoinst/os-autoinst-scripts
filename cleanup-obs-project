@@ -2,17 +2,38 @@
 
 # Cleans up a project on OBS
 
-# read/validate arguments
-obs_project=$1 confirmation=$2
-[[ $obs_project ]] || exit 1
-if [[ $confirmation != 'I am sure' ]]; then
-    echo "Skipping, pass 'I am sure' as 2nd argument to confirm"
-    exit 2
-fi
+force=
+while [[ $# -gt 0 ]]; do
+    case $1 in
+        -f | --force)
+            force=1
+            shift
+            ;;
+        *) break ;;
+    esac
+done
+
+obs_project=$1
+[[ $obs_project ]] || {
+    echo "Usage: $0 [--force] <project>" >&2
+    exit 1
+}
 
 set -euo pipefail
 
 # shellcheck source=/dev/null
 . "$(dirname "$0")"/_common
 
-delete_packages_from_obs_project "$obs_project"
+if [[ ! $force ]]; then
+    echo "Refusing to delete packages of '$obs_project' without --force. Packages which would be deleted:" >&2
+    list_packages "$obs_project" >&2 || exit $?
+    exit 2
+fi
+
+packages=$(list_packages "$obs_project") || exit $?
+if [[ -z $packages ]]; then
+    echo "'$obs_project' contains no packages, nothing to do" >&2
+    exit 0
+fi
+
+delete_packages_from_obs_project "$obs_project" cleanup-obs-project
