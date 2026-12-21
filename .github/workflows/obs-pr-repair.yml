@@ -30,7 +30,7 @@ on:
 permissions: {}
 
 concurrency:
-  group: obs-pr-repair-${{ github.event.client_payload.pr || 'sweep' }}
+  group: obs-pr-repair-${{ github.event.client_payload.pr || inputs.pr || 'sweep' }}
   cancel-in-progress: false
 
 jobs:

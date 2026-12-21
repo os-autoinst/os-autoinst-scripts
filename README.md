@@ -231,8 +231,12 @@ packages, is excluded or disabled, carries a stale commit SHA, or lacks reposito
 the workflow. With `--auto-repair` it recreates the project, adds the workflow's repositories and
 force-branches the package to the PR head, and with `--comment` it posts the diagnosis to the PR. A
 PR whose head commit never got OBS status checks is cycled through close and reopen instead, because
-OBS only reports them from a workflow run and a rebuild of the project posts nothing. A sweep cycles
-at most three PRs and the PR timeline bounds the cycle of one PR to once a day.
+OBS only reports them from a workflow run and a rebuild of the project posts nothing. Automatic
+repair of an open PR passes the shared guards: a sweep cycles at most three PRs and the PR timeline
+bounds the cycle to once a day and three cycles per head commit. Reopening a PR left closed skips the
+cooldown but not the per-head cap, explicit `--recreate` and `--retrigger-workflow` bypass the guards,
+and a failed reopen, blocked closed PR or failed open-PR listing exits the sweep non-zero citing the
+PR or repository.
 
 [.github/workflows/obs-pr-repair.yml](.github/workflows/obs-pr-repair.yml) sweeps
 `--org os-autoinst` every 20 minutes and also runs on `repository_dispatch` for a single PR. Each

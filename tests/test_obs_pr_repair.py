@@ -907,6 +907,17 @@ def test_recreate_project_auto_confirm() -> None:
     assert calls[1][-1] == ctx.obs_project
 
 
+def test_recreate_project_cycle_failure_skips_layout_repair() -> None:
+    ctx = openqa_context()
+    runner = MagicMock(return_value=make_completed_process(returncode=0, stdout="OPEN"))
+    with (
+        patch.object(sut, "cycle_pr", return_value=False),
+        patch.object(sut, "repair_after_cycle") as mock_repair,
+    ):
+        assert sut.recreate_project(ctx, auto_confirm=True, runner=runner) is False
+    assert not mock_repair.called
+
+
 def test_recreate_project_aborts_when_the_pr_state_is_unknown() -> None:
     ctx = openqa_context()
     runner = MagicMock(return_value=make_completed_process(returncode=1, stderr="gh offline"))
@@ -981,6 +992,10 @@ def test_main_multiple_actions_error() -> None:
     assert sut.main(["--retrigger-workflow", "--rebuild", "--skip-auth-check"]) == 1
 
 
+def cycle_event(event: str, timestamp: str) -> str:
+    return json.dumps({"event": event, "created_at": timestamp})
+
+
 def make_cycle_runner(states: Sequence[str], reopen_results: Sequence[bool]) -> MagicMock:
     """Answer PR state questions from states and reopen attempts from reopen_results."""
     state_iter, result_iter = iter(states), iter(reopen_results)
@@ -989,7 +1004,7 @@ def make_cycle_runner(states: Sequence[str], reopen_results: Sequence[bool]) -> 
         if command[2] == "view":
             state = next(state_iter, "")
             return make_completed_process(returncode=0 if state else 1, stdout=state, stderr="boom")
-        if command[1] == "api" or command[2] == "close":
+        if command[1] == "api" or command[2] in {"close", "comment"}:
             return make_completed_process(returncode=0)
         failed = not next(result_iter, True)
         return make_completed_process(returncode=1 if failed else 0, stderr="boom")
@@ -997,9 +1012,15 @@ def make_cycle_runner(states: Sequence[str], reopen_results: Sequence[bool]) -> 
     return MagicMock(side_effect=fake_runner)
 
 
+def test_reopen_pr_returns_when_already_open() -> None:
+    runner = MagicMock(return_value=make_completed_process(returncode=0, stdout="OPEN"))
+    assert sut.reopen_pr(openqa_context(), runner=runner, sleep=lambda _seconds: None) is True
+    runner.assert_called_once()
+
+
 def test_cycle_pr_closes_and_reopens() -> None:
     runner = make_cycle_runner(["OPEN", "CLOSED", "OPEN"], [True])
-    assert sut.cycle_pr(openqa_context(), runner=runner) is True
+    assert sut.cycle_pr(openqa_context(), runner=runner, sleep=lambda _seconds: None) is True
     commands = [call.args[0] for call in runner.call_args_list]
     assert commands[0] == [
         "gh",
@@ -1035,7 +1056,7 @@ def test_cycle_pr_failures(
     expected_reopens: int,
 ) -> None:
     runner = make_cycle_runner(states, reopen_results)
-    assert sut.cycle_pr(openqa_context(), runner=runner) is expected_success, desc
+    assert sut.cycle_pr(openqa_context(), runner=runner, sleep=lambda _seconds: None) is expected_success, desc
     reopens = len([call for call in runner.call_args_list if call.args[0][2] == "reopen"])
     assert reopens == expected_reopens, desc
     if expected_reopens == 0:
@@ -1049,48 +1070,280 @@ def test_cycle_pr_close_failure_aborts() -> None:
         return make_completed_process(returncode=1, stderr="boom")
 
     runner = MagicMock(side_effect=fake_runner)
-    assert sut.cycle_pr(openqa_context(), runner=runner) is False
+    assert sut.cycle_pr(openqa_context(), runner=runner, sleep=lambda _seconds: None) is False
     assert [call.args[0][2] for call in runner.call_args_list] == ["view", "close"]
 
 
 def test_cycle_pr_falls_back_to_the_rest_api() -> None:
-    runner = make_cycle_runner(["OPEN", "CLOSED", "CLOSED", "CLOSED", "OPEN"], [False, False])
-    assert sut.cycle_pr(openqa_context(), runner=runner) is True
+    runner = make_cycle_runner(["OPEN", "CLOSED", "CLOSED", "OPEN"], [False, False])
+    assert sut.cycle_pr(openqa_context(), runner=runner, sleep=lambda _seconds: None) is True
     commands = [call.args[0][:5] for call in runner.call_args_list]
     assert ["gh", "api", "-X", "PATCH", "repos/os-autoinst/openQA/pulls/7985"] in commands
 
 
 def test_cycle_pr_merged_pr_is_not_touched() -> None:
     runner = MagicMock(return_value=make_completed_process(returncode=0, stdout="MERGED"))
-    assert sut.cycle_pr(openqa_context(), runner=runner) is False
+    assert sut.cycle_pr(openqa_context(), runner=runner, sleep=lambda _seconds: None) is False
     assert [call.args[0][2] for call in runner.call_args_list] == ["view"]
 
 
 def test_cycle_pr_reopens_an_already_closed_pr() -> None:
     runner = make_cycle_runner(["CLOSED", "CLOSED", "OPEN"], [True])
-    assert sut.cycle_pr(openqa_context(), runner=runner) is True
+    assert sut.cycle_pr(openqa_context(), runner=runner, sleep=lambda _seconds: None) is True
     assert [call.args[0][2] for call in runner.call_args_list] == ["view", "view", "reopen", "view"]
 
 
+def test_reopen_pr_accepts_open_state_after_patch_failure() -> None:
+    states = iter(["CLOSED", "CLOSED", "OPEN"])
+
+    def fake_runner(cmd: Sequence[str]) -> subprocess.CompletedProcess[str]:
+        if cmd[2] == "view":
+            return make_completed_process(returncode=0, stdout=next(states, ""))
+        if cmd[1] == "api":
+            return make_completed_process(returncode=1, stderr="patch failed")
+        if cmd[2] == "comment":
+            raise AssertionError
+        return make_completed_process(returncode=1, stderr="reopen failed")
+
+    runner = MagicMock(side_effect=fake_runner)
+    assert sut.reopen_pr(openqa_context(), runner=runner, sleep=lambda _seconds: None) is True
+
+
+def test_reopen_pr_records_failed_reopen_marker() -> None:
+    runner = make_cycle_runner(["CLOSED", "CLOSED", "CLOSED"], [False, False])
+    assert sut.reopen_pr(openqa_context(), runner=runner, sleep=lambda _seconds: None) is False
+    commands = [call.args[0] for call in runner.call_args_list]
+    comment_bodies = [cmd[-1] for cmd in commands if cmd[1:4] == ["pr", "comment", "7985"]]
+    assert comment_bodies == [sut.REOPEN_FAILED_MARKER]
+    assert "please reopen it manually" in comment_bodies[0]
+
+
+@pytest.mark.parametrize("state", ["MERGED", ""])
+def test_reopen_pr_does_not_mark_non_closed_pr(state: str, caplog: pytest.LogCaptureFixture) -> None:
+    def fake_runner(cmd: Sequence[str]) -> subprocess.CompletedProcess[str]:
+        if cmd[2] == "view":
+            return make_completed_process(returncode=0, stdout=state)
+        if cmd[2] == "comment":
+            raise AssertionError
+        return make_completed_process(returncode=1, stderr="reopen failed")
+
+    runner = MagicMock(side_effect=fake_runner)
+    with caplog.at_level("ERROR"):
+        assert sut.reopen_pr(openqa_context(), runner=runner, sleep=lambda _seconds: None) is False
+    assert "could not be reopened" in caplog.text
+
+
+def test_reopen_pr_warns_when_failure_marker_cannot_be_posted(caplog: pytest.LogCaptureFixture) -> None:
+    states = iter(["CLOSED", "CLOSED", "CLOSED"])
+
+    def fake_runner(cmd: Sequence[str]) -> subprocess.CompletedProcess[str]:
+        if cmd[2] == "view":
+            return make_completed_process(returncode=0, stdout=next(states, ""))
+        if cmd[2] == "comment":
+            return make_completed_process(returncode=1, stderr="comment denied")
+        return make_completed_process(returncode=1, stderr="reopen failed")
+
+    with caplog.at_level("WARNING"):
+        assert (
+            sut.reopen_pr(openqa_context(), runner=MagicMock(side_effect=fake_runner), sleep=lambda _seconds: None)
+            is False
+        )
+    assert "comment denied" in caplog.text
+
+
+def test_cycle_pr_backs_off_between_reopen_attempts() -> None:
+    sleeps: list[float] = []
+    runner = make_cycle_runner(["OPEN", "CLOSED", "CLOSED", "OPEN"], [False, True])
+    assert sut.cycle_pr(openqa_context(), runner=runner, sleep=sleeps.append) is True
+    assert sleeps == [sut.REOPEN_BACKOFF_SECONDS]
+
+    fallback_sleeps: list[float] = []
+    runner = make_cycle_runner(["OPEN", "CLOSED", "CLOSED", "OPEN"], [False, False])
+    assert sut.cycle_pr(openqa_context(), runner=runner, sleep=fallback_sleeps.append) is True
+    assert fallback_sleeps == [sut.REOPEN_BACKOFF_SECONDS]
+
+
 @pytest.mark.parametrize(
-    ("desc", "cycled", "state", "cycles_left", "expected"),
+    ("desc", "events", "head_time", "state_and_budget", "expected"),
     [
-        ("open PR within cooldown is skipped", True, "OPEN", 3, False),
-        ("merged PR is skipped", False, "MERGED", 3, False),
-        ("unreadable state is skipped", False, "", 3, False),
-        ("exhausted budget is skipped", False, "OPEN", 0, False),
-        ("open PR with budget left may cycle", False, "OPEN", 3, True),
-        ("closed PR with budget left may be reopened", False, "CLOSED", 1, True),
+        (
+            "open PR within cooldown is skipped",
+            [("closed", datetime.now(UTC))],
+            datetime(2019, 1, 1, tzinfo=UTC),
+            ("OPEN", 3),
+            False,
+        ),
+        ("merged PR is skipped", [], datetime(2019, 1, 1, tzinfo=UTC), ("MERGED", 3), False),
+        ("unreadable state fails the repair", [], datetime(2019, 1, 1, tzinfo=UTC), ("", 3), None),
+        ("unreadable timeline fails the repair", None, datetime(2019, 1, 1, tzinfo=UTC), ("OPEN", 3), None),
+        ("unreadable head commit fails the repair", [], None, ("OPEN", 3), None),
+        ("exhausted budget is skipped", [], datetime(2019, 1, 1, tzinfo=UTC), ("OPEN", 0), False),
+        ("closed PR with exhausted budget fails the repair", [], datetime(2019, 1, 1, tzinfo=UTC), ("CLOSED", 0), None),
+        ("open PR with budget left may cycle", [], datetime(2019, 1, 1, tzinfo=UTC), ("OPEN", 3), True),
+        (
+            "closed PR is reopened despite a recent recorded failed reopen",
+            [("closed", datetime.now(UTC)), ("reopen_failed", datetime.now(UTC))],
+            datetime(2019, 1, 1, tzinfo=UTC),
+            ("CLOSED", 1),
+            True,
+        ),
+        (
+            "closed PR without a recorded reopen fails the repair",
+            [("closed", datetime(2020, 2, 1, tzinfo=UTC))],
+            datetime(2019, 1, 1, tzinfo=UTC),
+            ("CLOSED", 3),
+            None,
+        ),
+        (
+            "closed PR after an earlier successful reopen fails the repair",
+            [
+                ("closed", datetime(2020, 2, 1, tzinfo=UTC)),
+                ("reopened", datetime(2020, 2, 2, tzinfo=UTC)),
+                ("closed", datetime(2020, 2, 3, tzinfo=UTC)),
+            ],
+            datetime(2019, 1, 1, tzinfo=UTC),
+            ("CLOSED", 3),
+            None,
+        ),
+        (
+            "stale failed reopen marker does not cover a later close",
+            [
+                ("closed", datetime(2020, 2, 1, tzinfo=UTC)),
+                ("reopen_failed", datetime(2020, 2, 1, tzinfo=UTC)),
+                ("closed", datetime(2020, 2, 2, tzinfo=UTC)),
+            ],
+            datetime(2019, 1, 1, tzinfo=UTC),
+            ("CLOSED", 3),
+            None,
+        ),
+        (
+            "closed PR over the per-head cycle cap fails the repair",
+            [("reopened", datetime(2020, 2, 1, tzinfo=UTC))] * sut.MAX_CYCLES_PER_SHA,
+            datetime(2019, 1, 1, tzinfo=UTC),
+            ("CLOSED", 3),
+            None,
+        ),
+        (
+            "failed reopen markers at the cycle cap fail the repair",
+            [("reopen_failed", datetime(2020, 2, 1, tzinfo=UTC))] * sut.MAX_CYCLES_PER_SHA,
+            datetime(2019, 1, 1, tzinfo=UTC),
+            ("CLOSED", 3),
+            None,
+        ),
+        (
+            "paired close and failed reopen events count once",
+            [("closed", datetime(2020, 2, 1, tzinfo=UTC)), ("reopen_failed", datetime(2020, 2, 1, tzinfo=UTC))]
+            * (sut.MAX_CYCLES_PER_SHA - 1),
+            datetime(2019, 1, 1, tzinfo=UTC),
+            ("CLOSED", 3),
+            True,
+        ),
+        (
+            "cycle cap reached for head commit is skipped",
+            [("reopened", datetime(2020, 2, 1, tzinfo=UTC))] * sut.MAX_CYCLES_PER_SHA,
+            datetime(2019, 1, 1, tzinfo=UTC),
+            ("OPEN", 3),
+            False,
+        ),
+        (
+            "cycle cap below limit may cycle",
+            [("reopened", datetime(2020, 2, 1, tzinfo=UTC))] * (sut.MAX_CYCLES_PER_SHA - 1),
+            datetime(2019, 1, 1, tzinfo=UTC),
+            ("OPEN", 3),
+            True,
+        ),
+        (
+            "cycles before the head commit do not count toward the cap",
+            [("reopened", datetime(2018, 2, 1, tzinfo=UTC))] * sut.MAX_CYCLES_PER_SHA,
+            datetime(2019, 1, 1, tzinfo=UTC),
+            ("OPEN", 3),
+            True,
+        ),
+        (
+            "close events alone do not count as cycles",
+            [("closed", datetime(2020, 2, 1, tzinfo=UTC))] * sut.MAX_CYCLES_PER_SHA,
+            datetime(2019, 1, 1, tzinfo=UTC),
+            ("OPEN", 3),
+            True,
+        ),
     ],
 )
-def test_may_cycle(desc: str, *, cycled: bool, state: str, cycles_left: int, expected: bool) -> None:
+def test_may_cycle(
+    desc: str,
+    events: list[tuple[str, datetime]] | None,
+    head_time: datetime | None,
+    state_and_budget: tuple[str, int],
+    *,
+    expected: bool | None,
+) -> None:
+    state, cycles_left = state_and_budget
     options = argparse.Namespace(cycles_left=cycles_left)
     with (
-        patch.object(sut, "was_cycled_recently", return_value=cycled),
         patch.object(sut, "fetch_pr_state", return_value=state),
+        patch.object(sut, "fetch_cycle_events", return_value=events),
+        patch.object(sut, "fetch_head_commit_time", return_value=head_time),
     ):
         assert sut.may_cycle(openqa_context(), options) is expected, desc
-    assert options.cycles_left == (cycles_left - 1 if expected else cycles_left), desc
+    assert options.cycles_left == (cycles_left - 1 if expected is True else cycles_left), desc
+
+
+@pytest.mark.parametrize(
+    ("desc", "state", "cycles_left", "events", "expected_log"),
+    [
+        (
+            "open PR in cooldown logs the cooldown",
+            "OPEN",
+            3,
+            [("closed", datetime.now(UTC))],
+            "was cycled within the last",
+        ),
+        (
+            "closed PR without a reopen logs the block",
+            "CLOSED",
+            3,
+            [("closed", datetime(2020, 2, 1, tzinfo=UTC))],
+            "without a recorded reopen",
+        ),
+        (
+            "per-head cycle cap logs the cap",
+            "OPEN",
+            3,
+            [("reopened", datetime(2020, 2, 1, tzinfo=UTC))] * sut.MAX_CYCLES_PER_SHA,
+            "reached 3 cycles for its head commit",
+        ),
+        (
+            "exhausted budget for an open PR logs the skip",
+            "OPEN",
+            0,
+            [],
+            "leaving PR #7985 to the next run",
+        ),
+        (
+            "exhausted budget for a closed PR logs the failure",
+            "CLOSED",
+            0,
+            [],
+            "failing the repair of closed PR #7985",
+        ),
+    ],
+)
+def test_may_cycle_logs_the_guard_reason(
+    desc: str,
+    state: str,
+    cycles_left: int,
+    events: list[tuple[str, datetime]],
+    expected_log: str,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    options = argparse.Namespace(cycles_left=cycles_left)
+    with (
+        caplog.at_level("INFO"),
+        patch.object(sut, "fetch_pr_state", return_value=state),
+        patch.object(sut, "fetch_cycle_events", return_value=events),
+        patch.object(sut, "fetch_head_commit_time", return_value=datetime(2019, 1, 1, tzinfo=UTC)),
+    ):
+        sut.may_cycle(openqa_context(), options)
+    assert expected_log in caplog.text, desc
 
 
 def test_take_cycle_budget() -> None:
@@ -1104,22 +1357,102 @@ def test_take_cycle_budget() -> None:
 @pytest.mark.parametrize(
     ("desc", "stdout", "returncode", "expected"),
     [
-        ("cycle within the cooldown counts", datetime.now(UTC).isoformat().replace("+00:00", "Z"), 0, True),
-        ("cycle older than the cooldown does not count", "2020-01-01T00:00:00Z", 0, False),
-        ("timezone naive cycle date counts", datetime.now(UTC).replace(tzinfo=None).isoformat(), 0, True),
-        ("no cycle events does not count", "null", 0, False),
-        ("unreadable timeline counts as a cycle", "", 1, True),
-        ("invalid timestamp counts as a cycle", "not-a-date", 0, True),
-        ("newest page decides across pages", "2020-01-01T00:00:00Z\n2020-06-01T00:00:00Z", 0, False),
-        ("null page does not hide a recent cycle", f"null\n{datetime.now(UTC).isoformat()}", 0, True),
+        (
+            "closed and reopened events are parsed",
+            "\n".join([
+                cycle_event("closed", "2020-01-01T00:00:00Z"),
+                cycle_event("reopened", "2020-06-01T00:00:00Z"),
+            ]),
+            0,
+            [("closed", datetime(2020, 1, 1, tzinfo=UTC)), ("reopened", datetime(2020, 6, 1, tzinfo=UTC))],
+        ),
+        (
+            "null page lines are skipped",
+            f"null\n{cycle_event('closed', '2020-01-01T00:00:00Z')}",
+            0,
+            [("closed", datetime(2020, 1, 1, tzinfo=UTC))],
+        ),
+        (
+            "naive timestamp is treated as UTC",
+            cycle_event("closed", "2020-01-01T00:00:00"),
+            0,
+            [("closed", datetime(2020, 1, 1, tzinfo=UTC))],
+        ),
+        (
+            "failed reopen marker comment counts as a cycle event",
+            json.dumps({
+                "event": "commented",
+                "created_at": "2020-01-01T00:00:00Z",
+                "body": f"marker {sut.REOPEN_FAILED_MARKER}",
+            }),
+            0,
+            [("reopen_failed", datetime(2020, 1, 1, tzinfo=UTC))],
+        ),
+        ("unreadable timeline", "", 1, None),
+        ("invalid timestamp", cycle_event("closed", "not-a-date"), 0, None),
+        ("malformed cycle event", "not-json", 0, None),
+        ("non-object cycle event", "[]", 0, None),
     ],
 )
-def test_was_cycled_recently(desc: str, stdout: str, returncode: int, *, expected: bool) -> None:
+def test_fetch_cycle_events(
+    desc: str, stdout: str, returncode: int, expected: list[tuple[str, datetime]] | None
+) -> None:
     runner = MagicMock(return_value=make_completed_process(returncode=returncode, stdout=stdout))
-    assert sut.was_cycled_recently(openqa_context(), runner=runner) is expected, desc
+    assert sut.fetch_cycle_events(openqa_context(), runner=runner) == expected, desc
     command = runner.call_args.args[0]
     assert command[2] == "--paginate"
     assert command[3].endswith("/issues/7985/timeline?per_page=100")
+    assert command[4] == "--jq"
+    assert '.event=="closed"' in command[5]
+    assert '.event=="reopened"' in command[5]
+    assert f'contains("{sut.REOPEN_FAILED_TAG}")' in command[5]
+
+
+@pytest.mark.parametrize(
+    ("desc", "view_result", "commit_result", "expected"),
+    [
+        (
+            "commit date is parsed",
+            (0, "abc12345"),
+            (0, "2020-01-02T03:04:05Z"),
+            datetime(2020, 1, 2, 3, 4, 5, tzinfo=UTC),
+        ),
+        (
+            "naive commit date is treated as UTC",
+            (0, "abc12345"),
+            (0, "2020-01-02T03:04:05"),
+            datetime(2020, 1, 2, 3, 4, 5, tzinfo=UTC),
+        ),
+        ("PR head lookup failure returns None", (1, ""), (0, ""), None),
+        ("empty head SHA returns None", (0, ""), (0, ""), None),
+        ("commit lookup failure returns None", (0, "abc12345"), (1, ""), None),
+        ("invalid commit date returns None", (0, "abc12345"), (0, "not-a-date"), None),
+    ],
+)
+def test_fetch_head_commit_time(
+    desc: str,
+    view_result: tuple[int, str],
+    commit_result: tuple[int, str],
+    expected: datetime | None,
+) -> None:
+    view_code, view_stdout = view_result
+    commit_code, commit_stdout = commit_result
+
+    def fake_runner(cmd: Sequence[str]) -> subprocess.CompletedProcess[str]:
+        if cmd[1:3] == ["pr", "view"]:
+            return make_completed_process(returncode=view_code, stdout=view_stdout, stderr="view fail")
+        return make_completed_process(returncode=commit_code, stdout=commit_stdout, stderr="commit fail")
+
+    runner = MagicMock(side_effect=fake_runner)
+    assert sut.fetch_head_commit_time(openqa_context(), runner=runner) == expected, desc
+    if view_code == 0 and view_stdout:
+        assert runner.call_args_list[1].args[0] == [
+            "gh",
+            "api",
+            "repos/os-autoinst/openQA/commits/abc12345",
+            "--jq",
+            ".commit.committer.date",
+        ]
 
 
 def test_main_exception_returns_one() -> None:
@@ -1191,33 +1524,6 @@ def test_list_packages_and_files_failure() -> None:
     runner = MagicMock(return_value=make_completed_process(returncode=1))
     assert sut.list_packages("test", runner=runner) == []
     assert sut.list_package_files("test", "pkg", runner=runner) == []
-
-
-@pytest.mark.parametrize(
-    ("desc", "close_code", "reopen_code", "expected_success"),
-    [
-        ("close failure returns False", 1, 0, False),
-        ("reopen failure returns False", 0, 1, False),
-    ],
-)
-def test_recreate_project_gh_failures(desc: str, close_code: int, reopen_code: int, *, expected_success: bool) -> None:
-    ctx = sut.ProjectContext(
-        owner="os-autoinst",
-        repo="openQA",
-        pr_number=1,
-        workflow=sut.WorkflowConfig("", "", ""),
-        obs_project="proj",
-    )
-
-    def fake_runner(cmd: Sequence[str]) -> subprocess.CompletedProcess[str]:
-        if len(cmd) > 2 and cmd[2] == "close":
-            return make_completed_process(returncode=close_code, stderr="err")
-        if len(cmd) > 2 and cmd[2] == "reopen":
-            return make_completed_process(returncode=reopen_code, stderr="err")
-        return make_completed_process(returncode=0)
-
-    success = sut.recreate_project(ctx, auto_confirm=True, runner=fake_runner)
-    assert success is expected_success, desc
 
 
 def test_fetch_pr_head_commit_failure() -> None:
@@ -1523,6 +1829,12 @@ def test_diagnostics_is_obs_status_check(desc: str, check: dict[str, str], *, ex
             900,
             True,
         ),
+        (
+            "naive old update is treated as UTC and returns True",
+            "2020-01-01T00:00:00",
+            900,
+            True,
+        ),
     ],
 )
 def test_diagnostics_is_pr_grace_period_expired(
@@ -1754,11 +2066,51 @@ def test_auto_repair_dry_run_and_healthy(
 def test_auto_repair_not_found_live_execution() -> None:
     ctx = openqa_context()
     report = sut.DiagnosticReport(project_exists=False, status=sut.HealthStatus.NOT_FOUND)
-    with patch.object(sut, "recreate_project", return_value=True) as mock_recreate:
+    with (
+        patch.object(sut, "may_cycle", return_value=True) as mock_may_cycle,
+        patch.object(sut, "recreate_project", return_value=True) as mock_recreate,
+    ):
         success, actions = sut.auto_repair(ctx, report, dry_run=False)
         assert success is True
         assert actions == ["recreate_project"]
+        assert mock_may_cycle.called
         assert mock_recreate.called
+
+
+def test_auto_repair_not_found_uses_given_options() -> None:
+    ctx = openqa_context()
+    report = sut.DiagnosticReport(project_exists=False, status=sut.HealthStatus.NOT_FOUND)
+    options = argparse.Namespace(cycles_left=1)
+    with (
+        patch.object(sut, "may_cycle", return_value=True) as mock_may_cycle,
+        patch.object(sut, "recreate_project", return_value=True),
+    ):
+        success, actions = sut.auto_repair(ctx, report, dry_run=False, options=options)
+    assert success is True
+    assert actions == ["recreate_project"]
+    assert mock_may_cycle.call_args.args[1] is options
+
+
+@pytest.mark.parametrize(
+    ("desc", "allowed", "expected_success"),
+    [
+        ("guard rejection is a skip", False, True),
+        ("unreadable guard fails the repair", None, False),
+    ],
+)
+def test_auto_repair_not_found_skips_cycle_when_guard_rejects(
+    desc: str, *, allowed: bool | None, expected_success: bool
+) -> None:
+    ctx = openqa_context()
+    report = sut.DiagnosticReport(project_exists=False, status=sut.HealthStatus.NOT_FOUND)
+    with (
+        patch.object(sut, "may_cycle", return_value=allowed),
+        patch.object(sut, "recreate_project") as mock_recreate,
+    ):
+        success, actions = sut.auto_repair(ctx, report, dry_run=False)
+        assert success is expected_success, desc
+        assert actions == []
+        assert not mock_recreate.called
 
 
 def test_auto_repair_empty_project_live_execution() -> None:
@@ -1780,6 +2132,7 @@ def test_auto_repair_excluded_or_disabled_fallback_flow() -> None:
     report = sut.DiagnosticReport(project_exists=True, status=sut.HealthStatus.BROKEN_EXCLUDED_OR_DISABLED)
     with (
         patch.object(sut, "repair_branch", return_value=False),
+        patch.object(sut, "may_cycle", return_value=True),
         patch.object(sut, "recreate_project", return_value=True) as mock_recreate,
     ):
         success, actions = sut.auto_repair(ctx, report, dry_run=False)
@@ -1789,11 +2142,32 @@ def test_auto_repair_excluded_or_disabled_fallback_flow() -> None:
 
     with (
         patch.object(sut, "repair_branch", return_value=False),
+        patch.object(sut, "may_cycle", return_value=True),
         patch.object(sut, "recreate_project", return_value=False),
     ):
         success, actions = sut.auto_repair(ctx, report, dry_run=False)
         assert success is False
         assert actions == []
+
+    with (
+        patch.object(sut, "repair_branch", return_value=False),
+        patch.object(sut, "may_cycle", return_value=False),
+        patch.object(sut, "recreate_project") as mock_recreate,
+    ):
+        success, actions = sut.auto_repair(ctx, report, dry_run=False)
+        assert success is True
+        assert actions == []
+        assert not mock_recreate.called
+
+    with (
+        patch.object(sut, "repair_branch", return_value=False),
+        patch.object(sut, "may_cycle", return_value=None),
+        patch.object(sut, "recreate_project") as mock_recreate,
+    ):
+        success, actions = sut.auto_repair(ctx, report, dry_run=False)
+        assert success is False
+        assert actions == []
+        assert not mock_recreate.called
 
 
 def test_auto_repair_stale_sha_live_execution() -> None:
@@ -1819,48 +2193,53 @@ def test_auto_repair_missing_checks_live_execution() -> None:
     ctx = openqa_context()
     report = sut.DiagnosticReport(project_exists=True, status=sut.HealthStatus.MISSING_CHECKS)
     with (
-        patch.object(sut, "fetch_pr_state", return_value="OPEN"),
-        patch.object(sut, "was_cycled_recently", return_value=False),
+        patch.object(sut, "may_cycle", return_value=True) as mock_may_cycle,
         patch.object(sut, "cycle_pr", return_value=True) as mock_cycle,
     ):
         success, actions = sut.auto_repair(ctx, report, dry_run=False)
         assert success is True
         assert actions == ["cycle_pr"]
+        assert mock_may_cycle.called
         assert mock_cycle.called
 
 
 @pytest.mark.parametrize(
-    ("desc", "state", "cycle_ok", "expected_actions"),
+    ("desc", "cycle_ok", "expected_actions"),
     [
-        ("closed PR is reopened for reporting", "CLOSED", True, ["cycle_pr"]),
-        ("failed reopen reports no repair", "CLOSED", False, []),
+        ("successful cycle reports the action", True, ["cycle_pr"]),
+        ("failed reopen reports no repair", False, []),
     ],
 )
-def test_auto_repair_missing_checks_reopens_a_closed_pr(
-    desc: str, state: str, *, cycle_ok: bool, expected_actions: list[str]
-) -> None:
+def test_auto_repair_missing_checks_cycle_outcome(desc: str, *, cycle_ok: bool, expected_actions: list[str]) -> None:
     ctx = openqa_context()
     report = sut.DiagnosticReport(project_exists=True, status=sut.HealthStatus.MISSING_CHECKS)
     with (
-        patch.object(sut, "fetch_pr_state", return_value=state),
+        patch.object(sut, "may_cycle", return_value=True),
         patch.object(sut, "cycle_pr", return_value=cycle_ok),
-        patch.object(sut, "was_cycled_recently", return_value=True),
     ):
         success, actions = sut.auto_repair(ctx, report, dry_run=False)
     assert success is cycle_ok, desc
     assert actions == expected_actions, desc
 
 
-def test_auto_repair_missing_checks_skips_recent_cycle() -> None:
+@pytest.mark.parametrize(
+    ("desc", "allowed", "expected_success"),
+    [
+        ("recent cycle is skipped", False, True),
+        ("unreadable guard fails the repair", None, False),
+    ],
+)
+def test_auto_repair_missing_checks_skips_recent_cycle(
+    desc: str, *, allowed: bool | None, expected_success: bool
+) -> None:
     ctx = openqa_context()
     report = sut.DiagnosticReport(project_exists=True, status=sut.HealthStatus.MISSING_CHECKS)
     with (
-        patch.object(sut, "fetch_pr_state", return_value="OPEN"),
-        patch.object(sut, "was_cycled_recently", return_value=True),
+        patch.object(sut, "may_cycle", return_value=allowed),
         patch.object(sut, "cycle_pr") as mock_cycle,
     ):
         success, actions = sut.auto_repair(ctx, report, dry_run=False)
-        assert success is True
+        assert success is expected_success, desc
         assert actions == []
         assert not mock_cycle.called
 
@@ -1875,6 +2254,17 @@ def test_auto_repair_missing_checks_skips_recent_cycle() -> None:
                 {
                     "body": f"{sut.BOT_MARKER}\nPR Head SHA: `sha12345`",
                     "createdAt": datetime.now(UTC).isoformat(),
+                }
+            ],
+            "sha12345",
+            True,
+        ),
+        (
+            "matching bot comment with naive recent timestamp skips",
+            [
+                {
+                    "body": f"{sut.BOT_MARKER}\nPR Head SHA: `sha12345`",
+                    "createdAt": datetime.now(UTC).replace(tzinfo=None).isoformat(),
                 }
             ],
             "sha12345",
@@ -2002,7 +2392,7 @@ def test_auto_repair_cli_dispatch() -> None:
     ):
         exit_code = sut.main([*base_args, "--auto-repair", "--comment", "--dry-run"])
         assert exit_code == 0
-        assert mock_repair.called
+        assert mock_repair.call_args.kwargs["options"].auto_repair is True
         assert mock_comment.called
 
     exit_bad = sut.main([*base_args, "--auto-repair", "--rebuild"])
@@ -2076,41 +2466,66 @@ def test_discover_org_repositories(desc: str, returncode: int, stdout: str, org:
             [10, 20],
         ),
         (
-            "command failure returns empty list",
+            "command failure returns None",
             1,
             "",
-            [],
+            None,
         ),
         (
-            "empty stdout returns empty list",
+            "empty stdout returns None",
             0,
             "",
-            [],
+            None,
         ),
         (
-            "invalid json returns empty list",
+            "invalid json returns None",
             0,
             "invalid-json",
-            [],
+            None,
         ),
         (
-            "non-list json returns empty list",
+            "non-list json returns None",
             0,
             json.dumps({"error": "forbidden"}),
-            [],
+            None,
         ),
     ],
 )
-def test_fetch_open_prs(desc: str, returncode: int, stdout: str, expected: list[int]) -> None:
+def test_fetch_open_prs(desc: str, returncode: int, stdout: str, expected: list[int] | None) -> None:
     runner = MagicMock(return_value=make_completed_process(returncode=returncode, stdout=stdout))
     assert sut.fetch_open_prs("os-autoinst/openQA", runner=runner) == expected, desc
 
 
-def test_fetch_open_prs_warns_when_gh_fails(caplog: pytest.LogCaptureFixture) -> None:
+def test_fetch_open_prs_logs_error_when_gh_fails(caplog: pytest.LogCaptureFixture) -> None:
     runner = MagicMock(return_value=make_completed_process(returncode=1, stderr="search query rejected"))
     with caplog.at_level("WARNING"):
-        assert sut.fetch_open_prs("os-autoinst/openQA", runner=runner) == []
+        assert sut.fetch_open_prs("os-autoinst/openQA", runner=runner) is None
     assert "search query rejected" in caplog.text
+
+
+def test_fetch_open_prs_warns_about_malformed_entries(caplog: pytest.LogCaptureFixture) -> None:
+    stdout = json.dumps([{"number": 10}, {"number": "invalid"}, {"number": None}, {"number": True}, {}])
+    runner = MagicMock(return_value=make_completed_process(returncode=0, stdout=stdout))
+    with caplog.at_level("WARNING"):
+        assert sut.fetch_open_prs("os-autoinst/openQA", runner=runner) == [10]
+    assert "malformed entries" in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("desc", "stdout", "expected_message"),
+    [
+        ("empty output logs an error", "", "empty output"),
+        ("invalid json logs an error with the output", "invalid-json", "invalid-json"),
+        ("non-list json logs an error with the output", json.dumps({"error": "forbidden"}), "not a list"),
+    ],
+)
+def test_fetch_open_prs_logs_error_on_unusable_output(
+    desc: str, stdout: str, expected_message: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    runner = MagicMock(return_value=make_completed_process(returncode=0, stdout=stdout))
+    with caplog.at_level("WARNING"):
+        assert sut.fetch_open_prs("os-autoinst/openQA", runner=runner) is None
+    assert expected_message in caplog.text, desc
 
 
 def test_fetch_open_prs_requests_oldest_first() -> None:
@@ -2118,7 +2533,13 @@ def test_fetch_open_prs_requests_oldest_first() -> None:
     sut.fetch_open_prs("os-autoinst/openQA", runner=runner)
     cmd = runner.call_args.args[0]
     assert cmd[cmd.index("--search") + 1] == "sort:created-asc"
-    assert cmd[cmd.index("--limit") + 1] == "100"
+    assert cmd[cmd.index("--limit") + 1] == str(sut.MAX_OPEN_PRS_PER_REPO)
+
+
+def test_fetch_open_prs_preserves_the_returned_order() -> None:
+    stdout = json.dumps([{"number": 10}, {"number": 20}])
+    runner = MagicMock(return_value=make_completed_process(returncode=0, stdout=stdout))
+    assert sut.fetch_open_prs("os-autoinst/openQA", runner=runner) == [10, 20]
 
 
 def test_sweep_pr_context_failure() -> None:
@@ -2127,6 +2548,7 @@ def test_sweep_pr_context_failure() -> None:
     with patch.object(sut, "resolve_context", side_effect=RuntimeError("context err")):
         status = sut.sweep_pr("os-autoinst/openQA", 1, options, runner=runner)
         assert status == sut.HealthStatus.UNKNOWN
+    assert options.failed_repairs == [("os-autoinst/openQA", 1)]
 
 
 def test_sweep_pr_healthy_flow() -> None:
@@ -2143,18 +2565,30 @@ def test_sweep_pr_healthy_flow() -> None:
         assert not mock_repair.called
 
 
-def test_sweep_pr_skips_cycle_when_budget_is_used_up() -> None:
+def test_sweep_pr_passes_options_and_records_failed_repair(caplog: pytest.LogCaptureFixture) -> None:
     options = argparse.Namespace(auto_repair=True, comment=False, dry_run=False, cycles_left=0)
     ctx = openqa_context()
     report = sut.DiagnosticReport(project_exists=True, status=sut.HealthStatus.MISSING_CHECKS)
     with (
         patch.object(sut, "resolve_context", return_value=ctx),
         patch.object(sut, "diagnose", return_value=report),
-        patch.object(sut, "auto_repair") as mock_repair,
+        patch.object(sut, "auto_repair", return_value=(False, [])) as mock_repair,
+        caplog.at_level("ERROR"),
     ):
         status = sut.sweep_pr("os-autoinst/openQA", 7985, options)
     assert status == sut.HealthStatus.MISSING_CHECKS
-    assert not mock_repair.called
+    assert mock_repair.call_args.kwargs["options"] is options
+    assert options.failed_repairs == [("os-autoinst/openQA", 7985)]
+    assert "https://github.com/os-autoinst/openQA/pull/7985" in caplog.text
+
+    options.failed_repairs = [("other/repo", 1)]
+    with (
+        patch.object(sut, "resolve_context", return_value=ctx),
+        patch.object(sut, "diagnose", return_value=report),
+        patch.object(sut, "auto_repair", return_value=(False, [])),
+    ):
+        sut.sweep_pr("os-autoinst/openQA", 7985, options)
+    assert options.failed_repairs == [("other/repo", 1), ("os-autoinst/openQA", 7985)]
 
 
 def test_sweep_pr_unhealthy_with_auto_repair_and_comment() -> None:
@@ -2182,9 +2616,27 @@ def test_sweep_organization_dispatch_modes() -> None:
         res1 = sut.sweep_organization("os-autoinst")
         assert res1 == {"os-autoinst/openQA": [(7985, sut.HealthStatus.HEALTHY)]}
 
-        ns = argparse.Namespace(org="os-autoinst", auto_repair=True, comment=False, dry_run=True)
+        ns = argparse.Namespace(
+            org="os-autoinst",
+            auto_repair=True,
+            comment=False,
+            dry_run=True,
+            failed_repairs=[("stale/repo", 1)],
+        )
         res2 = sut.sweep_organization(ns)
         assert res2 == {"os-autoinst/openQA": [(7985, sut.HealthStatus.HEALTHY)]}
+        assert ns.failed_repairs == []
+        assert ns.failed_listings == []
+
+    ns_failed = argparse.Namespace(org="os-autoinst", auto_repair=False, comment=False, dry_run=False)
+    with (
+        patch.object(sut, "discover_org_repositories", return_value=["os-autoinst/openQA", "os-autoinst/scripts"]),
+        patch.object(sut, "fetch_open_prs", return_value=None),
+        patch.object(sut, "sweep_pr") as mock_sweep,
+    ):
+        assert sut.sweep_organization(ns_failed) == {"os-autoinst/openQA": [], "os-autoinst/scripts": []}
+    assert ns_failed.failed_listings == ["os-autoinst/openQA", "os-autoinst/scripts"]
+    assert not mock_sweep.called
 
 
 def test_run_action_org_sweep_return_codes() -> None:
@@ -2196,6 +2648,26 @@ def test_run_action_org_sweep_return_codes() -> None:
     ns_repair = argparse.Namespace(org="os-autoinst", auto_repair=True, comment=False, dry_run=False)
     with patch.object(sut, "sweep_organization", return_value=unhealthy_sweep):
         assert sut.run_action(None, ns_repair) == 0
+
+    ns_failed = argparse.Namespace(
+        org="os-autoinst",
+        auto_repair=True,
+        comment=False,
+        dry_run=False,
+        failed_repairs=[("os-autoinst/openQA", 7985)],
+    )
+    with patch.object(sut, "sweep_organization", return_value=unhealthy_sweep):
+        assert sut.run_action(None, ns_failed) == 1
+
+    ns_failed_listing = argparse.Namespace(
+        org="os-autoinst",
+        auto_repair=True,
+        comment=False,
+        dry_run=False,
+        failed_listings=["os-autoinst/openQA"],
+    )
+    with patch.object(sut, "sweep_organization", return_value=unhealthy_sweep):
+        assert sut.run_action(None, ns_failed_listing) == 1
 
     healthy_sweep = {"os-autoinst/openQA": [(1, sut.HealthStatus.HEALTHY)]}
     with patch.object(sut, "sweep_organization", return_value=healthy_sweep):
