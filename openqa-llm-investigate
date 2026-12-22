@@ -134,7 +134,7 @@ RESPONSE_RESERVE_TOKENS = 2048  # covers the three replies and the two follow-up
 # sized from production: the largest prompt the old limit cut needed 40294 tokens (76558 characters) at
 # 405-457 s, so the full 49152-token budget extrapolates to 494-557 s of the 600 s gateway timeout
 DEFAULT_INPUT_TOKENS = 49152
-ANALYSIS_LINE_MAX_CHARS = 500  # a single log or xfstests line must not crowd out the rest of the analysis
+ANALYSIS_LINE_MAX_CHARS = 3000  # history lines reach 2196; 61863-char firmware screens still get capped
 OMISSION_NOTE_CHARS = 100
 COMMITS_MAX_SHARE = 0.1  # of the prompt characters; larger test commits are dropped before the analysis is cut
 PROMPT_EXTENSION_MAX_SHARE = 0.1  # of the prompt characters; a larger test-specific extension is cut
