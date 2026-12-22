@@ -1415,6 +1415,7 @@ def test_run_submissions_defaults_for_tested_src_project(
     mocker: MockerFixture, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.chdir(tmp_path)
+    mock_run = mocker.patch("auto_submit.subprocess.run")
     mock_submitter = mocker.patch("auto_submit.AutoSubmitter")
     instance = mock_submitter.return_value
     instance.handle_auto_submit.return_value = True
@@ -1444,3 +1445,9 @@ def test_run_submissions_defaults_for_tested_src_project(
     assert kwargs["src_project"] == "devel:openQA:tested"
     assert kwargs["dst_project"] == "devel:openQA:tested"
     assert kwargs["staging_project"] == "none"
+    mock_run.assert_called_once_with(
+        ["cleanup-obs-project", "devel:openQA:testing", "I am sure"],
+        capture_output=False,
+        text=False,
+        check=True,
+    )
