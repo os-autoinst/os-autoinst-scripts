@@ -228,14 +228,23 @@ S:M:46114:434772  bash,libxmlb,snowball  bnc#1268975,jsc#PED-16570
 `obs-pr-repair` diagnoses the OBS SCM workflow PR projects that OBS creates from
 `.obs/workflows.yml`, and repairs them. It reports a staging project that is empty, has unbranched
 packages, is excluded or disabled, carries a stale commit SHA, or lacks repositories or checks from
-the workflow. With `--auto-repair` it recreates the project, adds the workflow's repositories,
-force-branches the package to the PR head and triggers a rebuild, and with `--comment` it posts the
-diagnosis to the PR.
+the workflow. With `--auto-repair` it recreates the project, adds the workflow's repositories and
+force-branches the package to the PR head, and with `--comment` it posts the diagnosis to the PR. A
+PR whose head commit never got OBS status checks is cycled through close and reopen instead, because
+OBS only reports them from a workflow run and a rebuild of the project posts nothing. Automatic
+repair of an open PR passes the shared guards: a sweep cycles at most three PRs and the PR timeline
+bounds the cycle to once a day and three cycles per head commit. Reopening a PR left closed skips the
+cooldown but not the per-head cap, explicit `--recreate` and `--retrigger-workflow` bypass the guards,
+and a failed reopen, blocked closed PR or failed open-PR listing exits the sweep non-zero citing the
+PR or repository.
 
 [.github/workflows/obs-pr-repair.yml](.github/workflows/obs-pr-repair.yml) sweeps
-`--org os-autoinst` every 20 minutes and also runs on `repository_dispatch` for a single PR. That
-workflow needs the secrets `OSC_USER`, `OSC_PASS` and `GH_TOKEN_FOR_ACTIONS` (falling back to
-`GITHUB_TOKEN`); it installs `osc` and uses the `gh` CLI of the runner image.
+`--org os-autoinst` every 20 minutes and also runs on `repository_dispatch` for a single PR. Each
+sweep covers the 100 oldest open PRs of a repository, so a PR that sat unrepaired does not age out of
+the window. That workflow needs the secrets `OSC_USER`, `OSC_PASS` and `GH_TOKEN_FOR_ACTIONS` (a
+token with pull-request write on every swept repository is required for repairs and comments; the
+fallback `GITHUB_TOKEN` only reaches the repository the run belongs to), and it installs `osc` and
+uses the `gh` CLI of the runner image.
 
 Diagnose a single PR, changing nothing:
 `uv run ./obs-pr-repair --repo os-autoinst/openQA --pr 7968 --auto-repair --comment --dry-run`
