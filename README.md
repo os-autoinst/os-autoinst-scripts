@@ -398,6 +398,16 @@ The sequence is as follows:
         * Check out and update the corresponding Git repository if the target
           is managed in Git.
 
+`trigger-openqa_in_openqa` requires an explicit `src_project` environment
+variable; `os-autoinst-obs-auto-submit` requires it through `--src-project` or
+the `src_project` environment variable. Both fail without one.
+
+`cleanup-obs-project` deletes all packages of a project except `-test` ones and
+requires `--force`; without it the script lists the packages it would delete and
+exits. `--package` limits deletion to the named packages. Each delete comment
+carries the Jenkins build tag, `manual` without one, or `cleanup-obs-project`
+when the script itself deletes.
+
 This is meant to provide an overview. Check out the help text of the individual
 scripts for details.
 
@@ -409,6 +419,7 @@ be built from the prepared repository, e.g.:
 ```
 $ ./os-autoinst-obs-auto-submit \
     --packages os-autoinst \
+    --src-project devel:openQA \
     --submit-target none \
     --submit-target-extra openSUSE:Leap:16.0 \
     --staging-project none \

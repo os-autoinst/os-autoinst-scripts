@@ -33,8 +33,15 @@ spec.loader.exec_module(cleanup_obs)
 
 @pytest.fixture(autouse=True)
 def clean_env(monkeypatch: pytest.MonkeyPatch) -> None:
-    for key in ("OSC", "PREFIX"):
+    for key in ("OSC", "PREFIX", "BUILD_TAG"):
         monkeypatch.delenv(key, raising=False)
+
+
+def test_help() -> None:
+    result = runner.invoke(cleanup_obs.app, ["--help"])
+    assert result.exit_code == 0
+    assert "Usage:" in result.output
+    assert "project" in result.output
 
 
 def test_no_project_is_rejected(mocker: MockerFixture) -> None:
@@ -44,23 +51,45 @@ def test_no_project_is_rejected(mocker: MockerFixture) -> None:
     mock_run.assert_not_called()
 
 
-@pytest.mark.parametrize("args", [["devel:openQA:testing"], ["devel:openQA:testing", "maybe"]])
-def test_missing_or_wrong_confirmation_is_rejected(mocker: MockerFixture, args: list[str]) -> None:
+def test_refuses_without_force(mocker: MockerFixture) -> None:
     mock_run = mocker.patch("common.obs.subprocess.run")
-    result = runner.invoke(cleanup_obs.app, args)
+    mock_run.return_value = subprocess.CompletedProcess(["osc"], 0, stdout="openQA\nos-autoinst\nopenQA-test\n")
+    result = runner.invoke(cleanup_obs.app, ["devel:openQA:testing"])
     assert result.exit_code == 2
-    assert "Skipping, pass 'I am sure' as 2nd argument to confirm" in result.output
-    mock_run.assert_not_called()
+    assert "Refusing to delete packages of 'devel:openQA:testing' without --force" in result.output
+    assert "openQA" in result.output
+    assert "os-autoinst" in result.output
+    assert "openQA-test" not in result.output
+    assert mock_run.call_count == 1
+    assert mock_run.call_args.args[0] == ["osc", "ls", "devel:openQA:testing"]
 
 
-def test_confirmed_cleanup_deletes_non_test_packages(mocker: MockerFixture) -> None:
+def test_old_confirmation_does_not_delete(mocker: MockerFixture) -> None:
+    mock_run = mocker.patch("common.obs.subprocess.run")
+    mock_run.return_value = subprocess.CompletedProcess(["osc"], 0, stdout="openQA\n")
+    result = runner.invoke(cleanup_obs.app, ["devel:openQA:testing", "I am sure"])
+    assert result.exit_code == 2
+    assert "Refusing" in result.output
+    assert mock_run.call_count == 1
+
+
+def test_force_empty_project(mocker: MockerFixture) -> None:
+    mock_run = mocker.patch("common.obs.subprocess.run")
+    mock_run.return_value = subprocess.CompletedProcess(["osc"], 0, stdout="")
+    result = runner.invoke(cleanup_obs.app, ["--force", "devel:openQA:testing"])
+    assert result.exit_code == 0
+    assert "'devel:openQA:testing' contains no packages, nothing to do" in result.output
+    assert mock_run.call_count == 1
+
+
+def test_force_deletes_packages_with_attribution(mocker: MockerFixture) -> None:
     mock_run = mocker.patch("common.obs.subprocess.run")
     mock_run.side_effect = [
-        subprocess.CompletedProcess(["osc"], 0, stdout="openQA\nos-autoinst\nopenQA-test\n"),
+        subprocess.CompletedProcess(["osc"], 0, stdout="openQA\nos-autoinst\nsomething-test\n"),
         subprocess.CompletedProcess(["osc"], 0),
         subprocess.CompletedProcess(["osc"], 0),
     ]
-    result = runner.invoke(cleanup_obs.app, ["devel:openQA:testing", "I am sure"])
+    result = runner.invoke(cleanup_obs.app, ["--force", "devel:openQA:testing"])
     assert result.exit_code == 0
     calls = [call.args[0] for call in mock_run.call_args_list]
     assert calls[0] == ["osc", "ls", "devel:openQA:testing"]
@@ -68,7 +97,7 @@ def test_confirmed_cleanup_deletes_non_test_packages(mocker: MockerFixture) -> N
         "osc",
         "rdelete",
         "-m",
-        "Cleaning up openQA to allow triggering new jobs",
+        "Cleaning up openQA to allow triggering new jobs (cleanup-obs-project)",
         "devel:openQA:testing",
         "openQA",
     ]
@@ -76,36 +105,64 @@ def test_confirmed_cleanup_deletes_non_test_packages(mocker: MockerFixture) -> N
         "osc",
         "rdelete",
         "-m",
-        "Cleaning up os-autoinst to allow triggering new jobs",
+        "Cleaning up os-autoinst to allow triggering new jobs (cleanup-obs-project)",
         "devel:openQA:testing",
         "os-autoinst",
     ]
 
 
-def test_empty_project_is_a_noop(mocker: MockerFixture) -> None:
+def test_force_with_explicit_packages_skips_listing(mocker: MockerFixture) -> None:
     mock_run = mocker.patch("common.obs.subprocess.run")
-    mock_run.return_value = subprocess.CompletedProcess(["osc"], 0, stdout="")
-    result = runner.invoke(cleanup_obs.app, ["devel:openQA:testing", "I am sure"])
+    mock_run.side_effect = [subprocess.CompletedProcess(["osc"], 0), subprocess.CompletedProcess(["osc"], 0)]
+    result = runner.invoke(
+        cleanup_obs.app, ["--force", "--package", "openQA", "--package=os-autoinst", "devel:openQA:testing"]
+    )
     assert result.exit_code == 0
-    assert mock_run.call_count == 1
+    calls = [call.args[0] for call in mock_run.call_args_list]
+    assert [cmd[-2:] for cmd in calls] == [["devel:openQA:testing", "openQA"], ["devel:openQA:testing", "os-autoinst"]]
+    assert all("rdelete" in cmd for cmd in calls)
 
 
-def test_listing_failure_is_fatal(mocker: MockerFixture) -> None:
+def test_force_listing_failure_is_fatal(mocker: MockerFixture) -> None:
     mock_run = mocker.patch("common.obs.subprocess.run")
     mock_run.side_effect = subprocess.CalledProcessError(1, ["osc", "ls"])
-    result = runner.invoke(cleanup_obs.app, ["devel:openQA:testing", "I am sure"])
+    result = runner.invoke(cleanup_obs.app, ["--force", "devel:openQA:testing"])
     assert result.exit_code == 1
-    assert "ERROR: failed to clean up packages of 'devel:openQA:testing'" in result.output
+    assert "ERROR: failed to list packages of 'devel:openQA:testing'" in result.output
     assert mock_run.call_count == 1
 
 
-def test_delete_failure_is_fatal(mocker: MockerFixture) -> None:
+def test_force_delete_failure_is_fatal(mocker: MockerFixture) -> None:
     mock_run = mocker.patch("common.obs.subprocess.run")
     mock_run.side_effect = [
         subprocess.CompletedProcess(["osc"], 0, stdout="openQA\n"),
         subprocess.CalledProcessError(1, ["osc", "rdelete"]),
     ]
-    result = runner.invoke(cleanup_obs.app, ["devel:openQA:testing", "I am sure"])
+    result = runner.invoke(cleanup_obs.app, ["--force", "devel:openQA:testing"])
     assert result.exit_code == 1
     assert "ERROR: failed to clean up packages of 'devel:openQA:testing'" in result.output
     assert mock_run.call_count == 2
+
+
+def test_refusal_listing_failure_is_fatal(mocker: MockerFixture) -> None:
+    mock_run = mocker.patch("common.obs.subprocess.run")
+    mock_run.side_effect = subprocess.CalledProcessError(1, ["osc", "ls"])
+    result = runner.invoke(cleanup_obs.app, ["devel:openQA:testing"])
+    assert result.exit_code == 1
+    assert "ERROR: failed to list packages of 'devel:openQA:testing'" in result.output
+    assert mock_run.call_count == 1
+
+
+def test_missing_package_argument_is_rejected(mocker: MockerFixture) -> None:
+    mock_run = mocker.patch("common.obs.subprocess.run")
+    result = runner.invoke(cleanup_obs.app, ["--force", "--package"])
+    assert result.exit_code == 2
+    mock_run.assert_not_called()
+
+
+def test_force_with_confirmation_argument_is_rejected(mocker: MockerFixture) -> None:
+    mock_run = mocker.patch("common.obs.subprocess.run")
+    result = runner.invoke(cleanup_obs.app, ["--force", "devel:openQA:testing", "I am sure"])
+    assert result.exit_code == 2
+    assert "unexpected confirmation argument with --force" in result.output
+    mock_run.assert_not_called()

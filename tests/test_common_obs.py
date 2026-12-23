@@ -17,7 +17,7 @@ if TYPE_CHECKING:
 
 @pytest.fixture(autouse=True)
 def clean_osc_env(monkeypatch: pytest.MonkeyPatch) -> None:
-    for key in ("OSC", "PREFIX"):
+    for key in ("OSC", "PREFIX", "BUILD_TAG"):
         monkeypatch.delenv(key, raising=False)
 
 
@@ -69,7 +69,10 @@ def test_list_packages_uses_runner() -> None:
     runner.assert_called_once_with(["osc", "ls", "devel:openQA"])
 
 
-def test_delete_packages_from_obs_project_deletes_non_test_packages(mocker: MockerFixture) -> None:
+def test_delete_packages_from_obs_project_uses_build_tag(
+    mocker: MockerFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("BUILD_TAG", "jenkins-trigger-openQA_in_openQA-TW-42")
     mock_run = mocker.patch("common.obs.subprocess.run")
     mock_run.side_effect = [
         subprocess.CompletedProcess(["osc"], 0, stdout="openQA\nos-autoinst\nsomething-test\n"),
@@ -84,7 +87,7 @@ def test_delete_packages_from_obs_project_deletes_non_test_packages(mocker: Mock
             "osc",
             "rdelete",
             "-m",
-            "Cleaning up openQA to allow triggering new jobs",
+            "Cleaning up openQA to allow triggering new jobs (jenkins-trigger-openQA_in_openQA-TW-42)",
             "devel:openQA:testing",
             "openQA",
         ],
@@ -92,10 +95,41 @@ def test_delete_packages_from_obs_project_deletes_non_test_packages(mocker: Mock
             "osc",
             "rdelete",
             "-m",
-            "Cleaning up os-autoinst to allow triggering new jobs",
+            "Cleaning up os-autoinst to allow triggering new jobs (jenkins-trigger-openQA_in_openQA-TW-42)",
             "devel:openQA:testing",
             "os-autoinst",
         ],
+    ]
+
+
+def test_delete_packages_defaults_to_manual_reason(mocker: MockerFixture) -> None:
+    mock_run = mocker.patch("common.obs.subprocess.run")
+    mock_run.return_value = subprocess.CompletedProcess(["osc"], 0)
+    obs.delete_packages_from_obs_project("devel:openQA:testing", packages=["openQA"])
+    assert mock_run.call_args.args[0] == [
+        "osc",
+        "rdelete",
+        "-m",
+        "Cleaning up openQA to allow triggering new jobs (manual)",
+        "devel:openQA:testing",
+        "openQA",
+    ]
+
+
+def test_delete_packages_explicit_reason_overrides_build_tag(
+    mocker: MockerFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("BUILD_TAG", "jenkins-42")
+    mock_run = mocker.patch("common.obs.subprocess.run")
+    mock_run.return_value = subprocess.CompletedProcess(["osc"], 0)
+    obs.delete_packages_from_obs_project("devel:openQA:testing", packages=["openQA"], reason="cleanup-obs-project")
+    assert mock_run.call_args.args[0] == [
+        "osc",
+        "rdelete",
+        "-m",
+        "Cleaning up openQA to allow triggering new jobs (cleanup-obs-project)",
+        "devel:openQA:testing",
+        "openQA",
     ]
 
 

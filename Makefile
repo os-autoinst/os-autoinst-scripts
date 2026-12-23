@@ -56,9 +56,9 @@ test-python: ## Run python tests
 
 test-online: ## Run tests that require online connection
 	dry_run=1 bash -x ./openqa-label-known-issues-multi < ./tests/incompletes
-	dry_run=1 ./trigger-openqa_in_openqa
+	dry_run=1 src_project=devel:openQA ./trigger-openqa_in_openqa
 	# Invalid JSON causes the job to abort with an error
-	-tw_openqa_host=example.com dry_run=1 ./trigger-openqa_in_openqa
+	-tw_openqa_host=example.com dry_run=1 src_project=devel:openQA ./trigger-openqa_in_openqa
 
 checkstyle: test-shellcheck test-yaml checkstyle-python check-code-health test-gitlint check-lock ## Run all style checks
 

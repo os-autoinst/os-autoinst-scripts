@@ -47,22 +47,24 @@ def list_packages(
     ]
 
 
-def delete_packages(
+def delete_packages(  # ruff: ignore[too-many-parameters]
     obs_project: str,
     packages: Sequence[str],
     osc_cmd_str: str | None = None,
     *,
+    reason: str | None = None,
     dry_run: bool = False,
     runner: OscRunner | None = None,
 ) -> list[str]:
     """Delete the given packages from an OBS project; raise on `osc rdelete` failure."""
+    delete_reason = reason or os.environ.get("BUILD_TAG") or "manual"
     deleted: list[str] = []
     for package in packages:
         cmd = [
             *osc_command(osc_cmd_str),
             "rdelete",
             "-m",
-            f"Cleaning up {package} to allow triggering new jobs",
+            f"Cleaning up {package} to allow triggering new jobs ({delete_reason})",
             obs_project,
             package,
         ]
@@ -75,11 +77,12 @@ def delete_packages(
     return deleted
 
 
-def delete_packages_from_obs_project(
+def delete_packages_from_obs_project(  # ruff: ignore[too-many-parameters]
     obs_project: str,
     osc_cmd_str: str | None = None,
     *,
     packages: Sequence[str] | None = None,
+    reason: str | None = None,
     dry_run: bool = False,
     runner: OscRunner | None = None,
 ) -> list[str]:
@@ -89,6 +92,7 @@ def delete_packages_from_obs_project(
         obs_project,
         selected,
         osc_cmd_str,
+        reason=reason,
         dry_run=dry_run,
         runner=runner,
     )

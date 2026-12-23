@@ -20,6 +20,8 @@ import tenacity
 import typer
 from openqa_client.client import OpenQA_Client
 
+from common.obs import delete_packages_from_obs_project
+
 log = logging.getLogger(__name__)
 
 
@@ -126,36 +128,6 @@ def run_osc_cmd(cmd: list[str]) -> subprocess.CompletedProcess[str]:
     return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")  # pragma: no cover
 
 
-def delete_packages_from_obs_project(obs_project: str, osc_cmd_str: str) -> None:
-    log.info("delete_packages_from_obs_project()")
-    cmd_ls = [*shlex.split(osc_cmd_str), "ls", obs_project]
-    try:
-        res = run_osc_cmd(cmd_ls)
-        packages = []
-        for line in res.stdout.splitlines():
-            pkg = line.strip()
-            if pkg and not pkg.endswith("-test"):
-                packages.append(pkg)
-    except subprocess.CalledProcessError as e:
-        log.debug("osc ls failed or project is empty: %s", get_err_msg(e))
-        packages = []
-
-    for package in packages:
-        log.info("Deleting %s from %s", package, obs_project)
-        cmd_del = [
-            *shlex.split(osc_cmd_str),
-            "rdelete",
-            "-m",
-            f"Cleaning up {package} to allow triggering new jobs",
-            obs_project,
-            package,
-        ]
-        try:
-            run_osc_cmd(cmd_del)
-        except subprocess.CalledProcessError as e:
-            log.error("Failed to delete package %s from %s: %s", package, obs_project, get_err_msg(e))
-
-
 def extract_comment_ids(api_output: str) -> list[str]:
     comment_ids = []
     for line in api_output.splitlines():
@@ -259,6 +231,16 @@ def monitor_single_job(
         time.sleep(sleep_time_val)
 
 
+def _cleanup_staging_project(staging_project: str, osc_cmd_str: str) -> None:
+    if pathlib.Path("job_post_skip_submission").exists():
+        log.warning("Not cleaning up '%s' as the trigger did not use it", staging_project)
+        return
+    try:
+        delete_packages_from_obs_project(staging_project, osc_cmd_str, runner=run_osc_cmd)
+    except (subprocess.SubprocessError, OSError) as e:
+        log.error("Failed to clean up OBS project '%s': %s", staging_project, e)
+
+
 app = typer.Typer(add_completion=False)
 
 
@@ -328,7 +310,7 @@ def main(
         log.warning("%s/t%d", host_val, fid)
 
     # delete packages from staging project in error case as we will not continue submitting those packages
-    delete_packages_from_obs_project(staging_project_val, osc_cmd_str)
+    _cleanup_staging_project(staging_project_val, osc_cmd_str)
 
     comment_on_failed_jobs(
         osc_cmd_str=osc_cmd_str,
