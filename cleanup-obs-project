@@ -1,18 +1,34 @@
-#!/bin/bash -e
+#!/usr/bin/env python3
+# Copyright SUSE LLC
+"""Delete packages of an OBS project after explicit confirmation."""
 
-# Cleans up a project on OBS
+from __future__ import annotations
 
-# read/validate arguments
-obs_project=$1 confirmation=$2
-[[ $obs_project ]] || exit 1
-if [[ $confirmation != 'I am sure' ]]; then
-    echo "Skipping, pass 'I am sure' as 2nd argument to confirm"
-    exit 2
-fi
+import subprocess
+from typing import Annotated
 
-set -euo pipefail
+import typer
 
-# shellcheck source=/dev/null
-. "$(dirname "$0")"/_common
+from common import obs
 
-delete_packages_from_obs_project "$obs_project"
+app = typer.Typer(add_completion=False, name="cleanup-obs-project")
+
+
+@app.command()
+def main(
+    project: Annotated[str, typer.Argument(help="OBS project to clean up.")],
+    confirmation: Annotated[str | None, typer.Argument(help="Must be 'I am sure' to confirm.")] = None,
+) -> None:
+    """Delete packages of an OBS project after explicit confirmation."""
+    if confirmation != "I am sure":
+        typer.echo("Skipping, pass 'I am sure' as 2nd argument to confirm")
+        raise typer.Exit(code=2)
+    try:
+        obs.delete_packages_from_obs_project(project)
+    except (subprocess.SubprocessError, OSError) as e:
+        typer.secho(f"ERROR: failed to clean up packages of '{project}': {e}", fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=1) from e
+
+
+if __name__ == "__main__":  # pragma: no cover
+    app()
