@@ -170,7 +170,10 @@ create_devel_openqa_snapshot() {
             debug_osc co --server-side-source-service-files "$src_project"/"$package"
         fi
         sync_changesrevision "$src_project" "$package" "$dst_rev"
-        create_snapshots "$package"
+        if ! create_snapshots "$package"; then
+            log-error "Failed to release package '$package'. Aborting"
+            return 1
+        fi
     done
     log-info "Wait until all packages are published under $staging_project"
     $osc prjresults --watch --xml -r openSUSE_Tumbleweed -a x86_64 "$staging_project"
