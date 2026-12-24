@@ -1,240 +1,538 @@
-#!/bin/bash -ex
+#!/usr/bin/env python3
+# Copyright SUSE LLC
+# ruff: file-ignore[boolean-positional-parameter-default]
+"""Trigger tests on an openQA instance testing openQA itself."""
 
-set -euo pipefail
+from __future__ import annotations
 
-# configuration variables with defaults.
-color=${color:-auto}
-target_host="${target_host:-"openqa.opensuse.org"}"
-target_host_proto="${target_host_proto:-"https"}"
-dry_run="${dry_run:-"0"}"
-tw_openqa_host="${tw_openqa_host:-"https://openqa.opensuse.org"}"
-tw_group_id="${tw_group_id:-"1"}"
-openqa_cli=${openqa_cli:-retry -e -- openqa-cli}
-arch="${arch:-"x86_64"}"
-machine="${machine:-"uefi"}"
-build_tag=${BUILD_TAG:-}
-client_prefix=${client_prefix:-}
-flavor=${flavor:-"dev"}
-version=${version:-"Tumbleweed"}
-full_run=${FULL:-}
-full_run_args=${full_run_args:-}
-group_id="${group_id:-"openQA"}"
-osc=${osc:-retry -e -- osc}
-src_project=${src_project:-}
-staging_project=${staging_project:-${src_project:+${src_project}:testing}}
-dst_project=${dst_project:-${src_project:+${src_project}:tested}}
-released_packages=()
-scenario_definitions="${scenario_definitions:-"scenario-definitions.yaml"}"
-XMLSTARLET=$(command -v xmlstarlet || true)
-[[ -n $XMLSTARLET ]] || (echo "Need xmlstarlet" >&2 && exit 1)
+import dataclasses
+import json
+import logging
+import pathlib
+import re
+import shlex
+import subprocess
+import sys
+import xml.etree.ElementTree as ET  # ruff: ignore[suspicious-xml-etree-import]
+from typing import Annotated
 
-dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-# shellcheck source=/dev/null
-. "$dir"/_common
+import httpx
+import tenacity
+import typer
 
-usage() {
-    cat << EOF
-Usage: $0 [OPTIONS]
+from common import obs
 
-Triggers tests on an openQA instance testing openQA itself.
+log = logging.getLogger(__name__)
 
-Can be configured additionally with environment variables.
+TW_HOST_DEFAULT = "https://openqa.opensuse.org"
+DEFAULT_OSC = "retry -e -- osc"
+DEFAULT_OPENQA_CLI = "retry -e -- openqa-cli"
+PARAM_CHANGESREVISION_RE = re.compile(
+    r'(<param\b[^>]*\bname=["\']changesrevision["\'][^>]*>)([^<]*)(</param>)',
+)
 
-Options:
- -h, --help         display this help
-EOF
-    exit "$1"
-}
 
-require_explicit_config() {
-    if [[ -z ${src_project:-} ]]; then
-        echo "ERROR: src_project must be set explicitly via the 'src_project' environment variable" >&2
-        return 1
-    fi
-}
+@dataclasses.dataclass
+class Config:
+    """Runtime configuration for the trigger pipeline."""
 
-cleanup_released_packages() {
-    local project=$1
-    if [[ ${#released_packages[@]} -eq 0 ]]; then
-        log-warn "Not cleaning up '$project' as this run did not release any packages"
-        return 0
-    fi
-    local args=()
-    for package in "${released_packages[@]}"; do
-        args+=(--package "$package")
-    done
-    log-info "Cleaning up packages released by this run from '$project': ${released_packages[*]}"
-    if [[ $dry_run == 1 ]]; then
-        log-info "[dry-run] Would execute: cleanup-obs-project --force ${args[*]} $project"
-        return 0
-    fi
-    OSC="$osc" cleanup-obs-project --force "${args[@]}" "$project"
-}
+    src_project: str = ""
+    target_host: str = "openqa.opensuse.org"
+    target_host_proto: str = "https"
+    dry_run: bool = False
+    tw_openqa_host: str = TW_HOST_DEFAULT
+    tw_group_id: str = "1"
+    openqa_cli: str = DEFAULT_OPENQA_CLI
+    arch: str = "x86_64"
+    machine: str = "uefi"
+    build_tag: str = ""
+    client_prefix: str = ""
+    flavor: str = "dev"
+    version: str = "Tumbleweed"
+    full_run: bool = False
+    full_run_args: str = ""
+    group_id: str = "openQA"
+    osc: str = DEFAULT_OSC
+    staging_project: str = ""
+    dst_project: str = ""
+    scenario_definitions: str = "scenario-definitions.yaml"
 
-main() {
-    opts=$(getopt -o h -l help -n "$0" -- "$@") || usage 1
-    eval set -- "$opts"
-    while true; do
-        case "$1" in
-            -h | --help) usage 0 ;;
-            --)
-                shift
-                break
-                ;;
-            *) break ;;
-        esac
-    done
-    require_explicit_config || return 1
-    [[ $dry_run == 1 ]] && client_prefix="echo" osc="echo $osc"
-    local qcow build rc=0
-    download_latest_published_tumbleweed_image
+    def __post_init__(self) -> None:
+        """Derive project defaults from src_project."""
+        self.osc = self.osc or DEFAULT_OSC
+        self.openqa_cli = self.openqa_cli or DEFAULT_OPENQA_CLI
+        if self.src_project:
+            self.staging_project = self.staging_project or f"{self.src_project}:testing"
+            self.dst_project = self.dst_project or f"{self.src_project}:tested"
 
-    #  Only use devel:openQA:testing for the hourly runs which we monitor
-    # and use for submit requests
-    if [[ $full_run ]]; then
-        staging_project=$src_project
-        flavor="dev-full" # Note: overrides any user-provided flavor
-    else
-        create_devel_openqa_snapshot || rc=$?
-        if [[ $rc != 0 ]]; then
-            # clean staging project in case the snapshot creation failed so we don't leave the staging project in an intermediate state
-            # note: This is best-effort as it might fail as well if the problem is OBS being down (for long enough so retries didn't help).
-            cleanup_released_packages "$staging_project" || log-warn "Failed to clean up packages released by this run"
-            return "$rc"
-        fi
-    fi
-    trigger
-}
 
-download_latest_published_tumbleweed_image() {
-    qcow=$(find_latest_published_tumbleweed_image "$tw_group_id" "$arch" "$machine" qcow)
-    if [ "$target_host_proto://$target_host" != "$tw_openqa_host" ]; then
-        url="${tw_openqa_host}/assets/hdd/${qcow}"
+def _cmd_tokens(cmd_str: str) -> list[str]:
+    return shlex.split(cmd_str)
 
-        # instead of manual wget it should also work to provide a whitelisted url to openqa as HDD_1_URL which should then download it itself but a first experiment didn't work
-        ${client_prefix} wget -c "$url" -O /var/lib/openqa/factory/hdd/"$qcow"
-    fi
-    # ensure the build tag conforms to coolo's unwritten rules for the openQA dashboard
-    build=$(echo "$build_tag" | sed -e "s/jenkins-trigger-openQA_in_openQA-/:/" -e "s/-/./g")
-}
 
-create_snapshots() {
-    local package=$1
-    log-info "Creating snapshots of $package"
-    $osc release --no-delay --target-project "$staging_project" --target-repository=openSUSE_Tumbleweed -r openSUSE_Tumbleweed -a x86_64 "$src_project" "$package"
-}
+def _write_skip_reason(message: str) -> None:
+    sys.stdout.write(f"{message}\n")
+    pathlib.Path("job_post_skip_submission").write_text(f"{message}\n", encoding="utf-8")
 
-# To avoid having a big changelog header (with date, email, blank line, version
-# and then the actual commit message) for every commit (or every push / service
-# trigger) we manipulate the .changes file and _servicedata, setting it back
-# to the staging version (e.g. devel:openQA:tested) and then let OBS generate
-# it again with all commits since that version in one changelog entry. With
-# this we get one update header per hour as a maximum.
-sync_changesrevision() {
-    log-info "sync_changesrevision $*"
-    local dir=$1
-    local package=$2
-    local dst_rev=$3
-    local count=0
-    path="$dir/$package"
-    local servicedatafile="$path"/_service:obs_scm:_servicedata
-    if [[ -e "$servicedatafile" ]]; then
-        # If this file has more than one <service> entry, it's likely because
-        # of some change in the _service file, and this needs to be fixed
-        # manually
-        count=$("$XMLSTARLET" sel -t -v "count(//service)" "$servicedatafile")
-        if [[ $count -ne 1 ]]; then
-            warn "'$servicedatafile' looks broken, please fix '$path/_servicedata' manually"
-            cat "$servicedatafile" >&2
-            exit 1
-        fi
-    fi
-    $client_prefix "$XMLSTARLET" ed -L -u "//param[@name='changesrevision']" -v "$dst_rev" "$path"/_servicedata
-    if ! diff -u "$path"/.osc/sources/_servicedata "$path"/_servicedata; then
-        debug_osc up "$path"
-        debug_osc cat "$dst_project" "$package" "$package".changes > "$path/$package".changes
-        debug_osc ci -m "sync changesrevision with $dst_project" "$path"
-        debug_osc up --server-side-source-service-files "$path"
-    fi
-}
 
-create_devel_openqa_snapshot() {
-    local auto_submit_packages staged_packages dst_rev
-    released_packages=()
-    auto_submit_packages=$(list_packages "$dst_project")
-    # A failure of 'osc ls' must not be mistaken for an empty project, otherwise
-    # we would release over a snapshot another pipeline is still testing.
-    if ! staged_packages=$(list_packages "$staging_project"); then
-        echo "+++ NOTE+++ Only triggering tests from $src_project (not overriding $staging_project and doing a submission) as '$staging_project' cannot be listed to check whether it is still in use" \
-            | tee job_post_skip_submission
-        staging_project=$src_project
-        return
-    fi
-    if [[ $staged_packages ]]; then
-        echo "+++ NOTE+++ Only triggering tests from $src_project (not overriding $staging_project and doing a submission) because $staging_project still contains packages. You might need to do a manual cleanup if no other pipeline is running. Packages: $staged_packages" \
-            | tee job_post_skip_submission
-        staging_project=$src_project
-        return
-    elif [[ -e job_post_skip_submission ]]; then
-        rm job_post_skip_submission
-    fi
-    log-info "Checking if all relevant packages are built and published before creating snapshot under $staging_project"
-    for package in $auto_submit_packages; do
-        local state
-        state=$($osc results -r openSUSE_Tumbleweed -a x86_64 --no-multibuild "$src_project" "$package")
-        if grep -q -v 'succeeded\|disabled' <<< "$state"; then
-            echo -e "Package $package is not yet ready for release\n$state" | tee job_post_skip_submission
-            cleanup_released_packages "$staging_project" || log-warn "Failed to clean up packages released by this run"
-            # The staging project has just been emptied again so the tests must
-            # not be pointed at it
-            staging_project=$src_project
+def _update_changesrevision(servicedata_file: pathlib.Path, dst_rev: str) -> None:
+    content = servicedata_file.read_text(encoding="utf-8")
+    if not PARAM_CHANGESREVISION_RE.search(content):
+        log.warning("No changesrevision parameter found in '%s'", servicedata_file)
+    updated = PARAM_CHANGESREVISION_RE.sub(lambda match: f"{match.group(1)}{dst_rev}{match.group(3)}", content)
+    if updated != content:
+        servicedata_file.write_text(updated, encoding="utf-8")
+
+
+def build_from_build_tag(build_tag: str) -> str:
+    """Convert the Jenkins build tag into an openQA BUILD value.
+
+    Example: 'jenkins-trigger-openQA_in_openQA-1234-a-b' -> ':1234.a.b'.
+    """
+    return build_tag.replace("jenkins-trigger-openQA_in_openQA-", ":", 1).replace("-", ".")
+
+
+class Trigger:
+    """Run one openQA-in-openQA trigger cycle."""
+
+    def __init__(self, config: Config) -> None:
+        self.config = config
+        self.staging_project = config.staging_project
+        self.dst_project = config.dst_project
+        self.flavor = config.flavor
+        self.qcow = ""
+        self.build = ""
+        self.released_packages: list[str] = []
+
+    def run_command(
+        self,
+        cmd: list[str],
+        *,
+        capture: bool = False,
+        mutating: bool = False,
+    ) -> subprocess.CompletedProcess[str]:
+        """Run a command, logging it and skipping mutating commands in dry-run mode."""
+        if mutating and self.config.dry_run:
+            log.info("[dry-run] Would execute: %s", " ".join(cmd))
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        log.info("[cmd] %s", " ".join(cmd))
+        try:
+            return subprocess.run(cmd, check=True, capture_output=capture, text=True)
+        except subprocess.CalledProcessError as e:
+            detail = "\n".join(text.strip() for text in (e.stdout, e.stderr) if text and text.strip())
+            log.exception("Command '%s' failed: %s", " ".join(cmd), detail)
+            raise
+
+    def osc(
+        self,
+        *args: str,
+        capture: bool = False,
+        mutating: bool = False,
+    ) -> subprocess.CompletedProcess[str]:
+        """Run an osc subcommand."""
+        return self.run_command([*_cmd_tokens(self.config.osc), *args], capture=capture, mutating=mutating)
+
+    def debug_osc(
+        self,
+        *args: str,
+        capture: bool = False,
+        mutating: bool = False,
+    ) -> subprocess.CompletedProcess[str]:
+        """Run an osc subcommand with debug logging."""
+        log.debug("### osc %s", " ".join(args))
+        return self.osc(*args, capture=capture, mutating=mutating)
+
+    def _obs_runner(self, cmd: list[str]) -> subprocess.CompletedProcess[str]:
+        return self.run_command(cmd, capture=True)
+
+    def list_packages(self, project: str) -> list[str]:
+        """List non-test packages of an OBS project."""
+        return obs.list_packages(project, self.config.osc, runner=self._obs_runner)
+
+    def cleanup_released_packages(self, project: str) -> None:
+        """Delete only packages released by this run from the given project."""
+        if not self.released_packages:
+            log.warning("Not cleaning up '%s' as this run did not release any packages", project)
             return
-        fi
-        dst_rev=$(last_revision "$dst_project" "$package" "$dst_project")
-        log-info "Last revision for '$dst_project/$package': $dst_rev"
-        if [[ -e "$src_project"/"$package" ]]; then
-            debug_osc up --server-side-source-service-files "$src_project"/"$package"
-        else
-            debug_osc co --server-side-source-service-files "$src_project"/"$package"
-        fi
-        sync_changesrevision "$src_project" "$package" "$dst_rev"
-        create_snapshots "$package"
-        released_packages+=("$package")
-    done
-    log-info "Wait until all packages are published under $staging_project"
-    $osc prjresults --watch --xml -r openSUSE_Tumbleweed -a x86_64 "$staging_project"
-}
+        log.info("Cleaning up packages released by this run from '%s': %s", project, " ".join(self.released_packages))
+        obs.delete_packages_from_obs_project(
+            project,
+            self.config.osc,
+            packages=list(self.released_packages),
+            reason=self.config.build_tag or "cleanup-obs-project",
+            dry_run=self.config.dry_run,
+            runner=self._obs_runner,
+        )
 
-trigger() {
-    # prevent host access problem when running within o3 infrastructure
-    # where o3 is not reachable over https
-    declare -a ARGS
-    [[ $target_host = "openqa.opensuse.org" ]] && ARGS+=("OPENQA_HOST=http://openqa.opensuse.org")
-    # shellcheck disable=SC2206
-    [[ $full_run_args ]] && ARGS+=($full_run_args)
+    def _latest_published_tw_builds(self, group_id: str) -> list[str]:
+        url = f"{self.config.tw_openqa_host}/group_overview/{group_id}.json"
 
-    local schedule_args=()
-    if [[ $scenario_definitions =~ ^https?:// ]]; then
-        schedule_args+=("SCENARIO_DEFINITIONS_YAML_FILE=$scenario_definitions" "async=1")
-    elif [[ -f $scenario_definitions ]]; then
-        schedule_args+=("--param-file" "SCENARIO_DEFINITIONS_YAML=$scenario_definitions")
-    else
-        local scenario_url="https://raw.githubusercontent.com/os-autoinst/os-autoinst-distri-openQA/master/${scenario_definitions}"
-        schedule_args+=("SCENARIO_DEFINITIONS_YAML_FILE=$scenario_url" "async=1")
-    fi
+        def fetch() -> httpx.Response:
+            response = httpx.get(url, follow_redirects=True, timeout=60)
+            response.raise_for_status()
+            return response
 
-    # shellcheck disable=SC2086
-    ${client_prefix} ${openqa_cli} \
-        schedule --host "${target_host_proto}://${target_host}" \
-        "${schedule_args[@]}" \
-        VERSION="${version}" \
-        DISTRI=openqa FLAVOR="${flavor}" ARCH="${arch}" \
-        HDD_1="$qcow" BUILD="${build}" _GROUP="${group_id}" \
-        OPENQA_OBS_PROJECT="$staging_project" \
-        "${ARGS[@]}" \
-        | tee full_job_post_response
-    head -1 full_job_post_response > job_post_response
-    rm -f full_job_post_response
-}
+        response = tenacity.Retrying(
+            stop=tenacity.stop_after_attempt(4),
+            wait=tenacity.wait_exponential(multiplier=2, min=3, max=300),
+            retry=tenacity.retry_if_exception_type(httpx.HTTPError),
+            before_sleep=tenacity.before_sleep_log(log, logging.WARNING),
+            reraise=True,
+        )(fetch)
+        payload = response.json()
+        build_results = payload.get("build_results") if isinstance(payload, dict) else None
+        builds = [
+            build_result["build"]
+            for build_result in (build_results if isinstance(build_results, list) else [])
+            if isinstance(build_result, dict)
+            and isinstance(build_result.get("tag"), dict)
+            and build_result["tag"].get("description") == "published"
+            and build_result.get("version") == "Tumbleweed"
+            and isinstance(build_result.get("build"), str)
+        ]
+        return sorted(builds, reverse=True)
 
-caller 0 > /dev/null || main "$@"
+    def _get_image(self, name_pattern: str) -> str:
+        result = self.run_command(
+            [*_cmd_tokens(self.config.openqa_cli), "api", "--host", self.config.tw_openqa_host, "assets"],
+            capture=True,
+        )
+        data = json.loads(result.stdout or "{}")
+        assets = data.get("assets") if isinstance(data, dict) else None
+        for asset in assets if isinstance(assets, list) else []:
+            if (
+                isinstance(asset, dict)
+                and asset.get("size") is not None
+                and isinstance(asset.get("name"), str)
+                and re.search(name_pattern, asset["name"])
+            ):
+                return asset["name"]
+        return ""
+
+    def find_latest_published_tumbleweed_image(self, image_type: str = "qcow") -> str:
+        """Return the latest published Tumbleweed image asset name."""
+        latest_builds = self._latest_published_tw_builds(self.config.tw_group_id)
+        if not latest_builds:
+            log.warning("Unable to find latest published Tumbleweed builds.")
+            raise typer.Exit(code=1)
+        image = ""
+        for build in latest_builds:
+            if image_type == "iso":
+                pattern = rf"Tumbleweed-NET-{re.escape(self.config.arch)}-Snapshot{re.escape(build)}-Media\.iso$"
+            else:
+                pattern = (
+                    rf"Tumbleweed-{re.escape(self.config.arch)}-{re.escape(build)}-"
+                    rf"minimalx@{re.escape(self.config.machine)}\.qcow"
+                )
+            image = self._get_image(pattern)
+            if image:
+                break
+            log.warning(
+                "Unable to determine %s image for Tumbleweed build '%s' (for architecture '%s' and machine '%s').",
+                image_type,
+                build,
+                self.config.arch,
+                self.config.machine,
+            )
+        if not image:
+            raise typer.Exit(code=2)
+        return image
+
+    def download_latest_published_tumbleweed_image(self) -> None:
+        """Resolve the latest image and ensure it is available locally when needed."""
+        self.qcow = self.find_latest_published_tumbleweed_image()
+        target_url = f"{self.config.target_host_proto}://{self.config.target_host}"
+        if target_url != self.config.tw_openqa_host:
+            url = f"{self.config.tw_openqa_host}/assets/hdd/{self.qcow}"
+            cmd = [
+                *_cmd_tokens(self.config.client_prefix),
+                "wget",
+                "-c",
+                url,
+                "-O",
+                f"/var/lib/openqa/factory/hdd/{self.qcow}",
+            ]
+            self.run_command(cmd, mutating=True)
+        self.build = build_from_build_tag(self.config.build_tag)
+
+    def _skip_submission(self, message: str, *, cleanup: bool = False) -> None:
+        _write_skip_reason(message)
+        if cleanup:
+            self._cleanup_after_failed_snapshot()
+        self.staging_project = self.config.src_project
+
+    def _package_state(self, package: str) -> tuple[bool, str]:
+        result = self.osc(
+            "results",
+            "-r",
+            "openSUSE_Tumbleweed",
+            "-a",
+            "x86_64",
+            "--no-multibuild",
+            self.config.src_project,
+            package,
+            capture=True,
+        )
+        state = (result.stdout or "").rstrip("\n")
+        lines = state.splitlines()
+        ready = bool(lines) and not any(not re.search(r"succeeded|disabled", line) for line in lines)
+        return ready, state
+
+    def _prepare_checkout(self, package: str) -> None:
+        path = pathlib.Path(self.config.src_project) / package
+        action = "up" if path.exists() else "co"
+        self.debug_osc(action, "--server-side-source-service-files", str(path), mutating=True)
+
+    def last_revision(self, project: str, package: str, target: str) -> str:
+        """Extract the last version revision from a package changelog."""
+        log.debug("last_revision %s %s", project, package)
+        filename = f"{package}.changes"
+        if project != target:
+            filename = f"_service:obs_scm:{filename}"
+        result = self.debug_osc("cat", f"{project}/{package}/{filename}", capture=True)
+        for line in (result.stdout or "").splitlines():
+            if "Update to version" in line:
+                match = re.search(r"\.([^.:]+):$", line)
+                if match:
+                    return match.group(1)
+        return ""
+
+    def sync_changesrevision(self, src_project: str, package: str, dst_rev: str) -> None:
+        """Sync the changesrevision baseline from the destination project."""
+        log.info("sync_changesrevision %s %s %s", src_project, package, dst_rev)
+        if self.config.dry_run:
+            log.info("[dry-run] Would sync changesrevision for '%s/%s' to '%s'", src_project, package, dst_rev)
+            return
+        path = pathlib.Path(src_project) / package
+        service_servicedata = path / "_service:obs_scm:_servicedata"
+        if service_servicedata.exists():
+            count = len(ET.parse(service_servicedata).findall(".//service"))  # ruff: ignore[suspicious-xml-element-tree-usage]
+            if count != 1:
+                log.warning("'%s' looks broken, please fix '%s/_servicedata' manually", service_servicedata, path)
+                sys.stderr.write(service_servicedata.read_text(encoding="utf-8"))
+                raise typer.Exit(code=1)
+        servicedata = path / "_servicedata"
+        _update_changesrevision(servicedata, dst_rev)
+        sources_servicedata = path / ".osc" / "sources" / "_servicedata"
+        if not sources_servicedata.exists() or servicedata.read_text(encoding="utf-8") != sources_servicedata.read_text(
+            encoding="utf-8",
+        ):
+            self.debug_osc("up", str(path), mutating=True)
+            result = self.debug_osc("cat", self.dst_project, package, f"{package}.changes", capture=True)
+            (path / f"{package}.changes").write_text(result.stdout or "", encoding="utf-8")
+            self.debug_osc("ci", "-m", f"sync changesrevision with {self.dst_project}", str(path), mutating=True)
+            self.debug_osc("up", "--server-side-source-service-files", str(path), mutating=True)
+
+    def create_snapshots(self, package: str) -> None:
+        """Release a package into the staging project."""
+        log.info("Creating snapshots of %s", package)
+        self.osc(
+            "release",
+            "--no-delay",
+            "--target-project",
+            self.staging_project,
+            "--target-repository=openSUSE_Tumbleweed",
+            "-r",
+            "openSUSE_Tumbleweed",
+            "-a",
+            "x86_64",
+            self.config.src_project,
+            package,
+            mutating=True,
+        )
+
+    def _release_package(self, package: str) -> bool:
+        try:
+            self.create_snapshots(package)
+        except (subprocess.SubprocessError, OSError):
+            log.exception("Failed to release package '%s'. Aborting", package)
+            return False
+        return True
+
+    def create_devel_openqa_snapshot(self) -> int:
+        """Create the staging snapshot from tested packages."""
+        self.released_packages = []
+        auto_submit_packages = self.list_packages(self.dst_project)
+        try:
+            staged_packages = self.list_packages(self.staging_project)
+        except (subprocess.SubprocessError, OSError):
+            self._skip_submission(
+                f"+++ NOTE+++ Only triggering tests from {self.config.src_project} (not overriding "
+                f"{self.staging_project} and doing a submission) as '{self.staging_project}' cannot be listed "
+                "to check whether it is still in use",
+            )
+            return 0
+        if staged_packages:
+            self._skip_submission(
+                f"+++ NOTE+++ Only triggering tests from {self.config.src_project} (not overriding "
+                f"{self.staging_project} and doing a submission) because {self.staging_project} still contains "
+                f"packages. You might need to do a manual cleanup if no other pipeline is running. "
+                f"Packages: {' '.join(staged_packages)}",
+            )
+            return 0
+        skip_file = pathlib.Path("job_post_skip_submission")
+        if skip_file.exists():
+            skip_file.unlink()
+        log.info(
+            "Checking if all relevant packages are built and published before creating snapshot under %s",
+            self.staging_project,
+        )
+        for package in auto_submit_packages:
+            ready, state = self._package_state(package)
+            if not ready:
+                self._skip_submission(f"Package {package} is not yet ready for release\n{state}", cleanup=True)
+                return 0
+            dst_rev = self.last_revision(self.dst_project, package, self.dst_project)
+            log.info("Last revision for '%s/%s': %s", self.dst_project, package, dst_rev)
+            self._prepare_checkout(package)
+            self.sync_changesrevision(self.config.src_project, package, dst_rev)
+            if not self._release_package(package):
+                return 1
+            self.released_packages.append(package)
+        log.info("Wait until all packages are published under %s", self.staging_project)
+        self.osc(
+            "prjresults",
+            "--watch",
+            "--xml",
+            "-r",
+            "openSUSE_Tumbleweed",
+            "-a",
+            "x86_64",
+            self.staging_project,
+            mutating=True,
+        )
+        return 0
+
+    def _schedule_args(self) -> list[str]:
+        scenario = self.config.scenario_definitions
+        if re.match(r"^https?://", scenario):
+            return [f"SCENARIO_DEFINITIONS_YAML_FILE={scenario}", "async=1"]
+        if pathlib.Path(scenario).is_file():
+            return ["--param-file", f"SCENARIO_DEFINITIONS_YAML={scenario}"]
+        scenario_url = f"https://raw.githubusercontent.com/os-autoinst/os-autoinst-distri-openQA/master/{scenario}"
+        return [f"SCENARIO_DEFINITIONS_YAML_FILE={scenario_url}", "async=1"]
+
+    def trigger(self) -> None:
+        """Schedule openQA jobs for the staging project."""
+        args: list[str] = []
+        if self.config.target_host == "openqa.opensuse.org":
+            args.append("OPENQA_HOST=http://openqa.opensuse.org")
+        if self.config.full_run_args:
+            args.extend(shlex.split(self.config.full_run_args))
+        cmd = [
+            *_cmd_tokens(self.config.client_prefix),
+            *_cmd_tokens(self.config.openqa_cli),
+            "schedule",
+            "--host",
+            f"{self.config.target_host_proto}://{self.config.target_host}",
+            *self._schedule_args(),
+            f"VERSION={self.config.version}",
+            "DISTRI=openqa",
+            f"FLAVOR={self.flavor}",
+            f"ARCH={self.config.arch}",
+            f"HDD_1={self.qcow}",
+            f"BUILD={self.build}",
+            f"_GROUP={self.config.group_id}",
+            f"OPENQA_OBS_PROJECT={self.staging_project}",
+            *args,
+        ]
+        if self.config.dry_run:
+            log.info("[dry-run] Would execute: %s", " ".join(cmd))
+            return
+        result = self.run_command(cmd, capture=True)
+        output = result.stdout or ""
+        sys.stdout.write(output)
+        lines = output.splitlines()
+        first_line = f"{lines[0]}\n" if lines else ""
+        pathlib.Path("job_post_response").write_text(first_line, encoding="utf-8")
+
+    def _cleanup_after_failed_snapshot(self) -> None:
+        try:
+            self.cleanup_released_packages(self.staging_project)
+        except (subprocess.SubprocessError, OSError) as e:
+            log.warning("Failed to clean up packages released by this run: %s", e)
+
+    def run(self) -> int:
+        """Validate configuration, prepare the snapshot and trigger tests."""
+        if not self.config.src_project:
+            log.error("src_project must be set explicitly via the 'src_project' environment variable")
+            return 1
+        self.download_latest_published_tumbleweed_image()
+        if self.config.full_run:
+            self.staging_project = self.config.src_project
+            self.flavor = "dev-full"
+        else:
+            rc = 1
+            snapshot_succeeded = False
+            try:
+                rc = self.create_devel_openqa_snapshot()
+                snapshot_succeeded = rc == 0
+            finally:
+                if not snapshot_succeeded:
+                    self._cleanup_after_failed_snapshot()
+            if rc != 0:
+                return rc
+        self.trigger()
+        return 0
+
+
+app = typer.Typer(add_completion=False, name="trigger-openqa_in_openqa")
+
+
+@app.command(name="trigger-openqa_in_openqa", context_settings={"help_option_names": ["-h", "--help"]})
+def main(  # ruff: ignore[too-many-parameters, too-many-positional-parameters]
+    src_project: Annotated[str, typer.Option(envvar="src_project", help="OBS source project.")] = "",
+    target_host: Annotated[str, typer.Option(envvar="target_host", help="openQA host.")] = "openqa.opensuse.org",
+    target_host_proto: Annotated[str, typer.Option(envvar="target_host_proto", help="openQA host protocol.")] = "https",
+    dry_run: Annotated[bool, typer.Option(envvar="dry_run", help="Only log mutating commands.")] = False,
+    tw_openqa_host: Annotated[str, typer.Option(envvar="tw_openqa_host", help="Tumbleweed openQA host.")] = (
+        TW_HOST_DEFAULT
+    ),
+    tw_group_id: Annotated[str, typer.Option(envvar="tw_group_id", help="Tumbleweed openQA group id.")] = "1",
+    openqa_cli: Annotated[str, typer.Option(envvar="openqa_cli", help="openqa-cli command.")] = DEFAULT_OPENQA_CLI,
+    arch: Annotated[str, typer.Option(envvar="arch", help="Architecture.")] = "x86_64",
+    machine: Annotated[str, typer.Option(envvar="machine", help="Machine type.")] = "uefi",
+    build_tag: Annotated[str, typer.Option(envvar="BUILD_TAG", help="Jenkins build tag.")] = "",
+    client_prefix: Annotated[str, typer.Option(envvar="client_prefix", help="Client command prefix.")] = "",
+    flavor: Annotated[str, typer.Option(envvar="flavor", help="openQA flavor.")] = "dev",
+    version: Annotated[str, typer.Option(envvar="version", help="openQA version.")] = "Tumbleweed",
+    full_run: Annotated[bool, typer.Option(envvar="FULL", help="Run against the source project.")] = False,
+    full_run_args: Annotated[str, typer.Option(envvar="full_run_args", help="Extra schedule arguments.")] = "",
+    group_id: Annotated[str, typer.Option(envvar="group_id", help="openQA group name.")] = "openQA",
+    osc: Annotated[str, typer.Option(envvar="osc", help="osc command.")] = DEFAULT_OSC,
+    staging_project: Annotated[str, typer.Option(envvar="staging_project", help="Staging OBS project.")] = "",
+    dst_project: Annotated[str, typer.Option(envvar="dst_project", help="Destination OBS project.")] = "",
+    scenario_definitions: Annotated[
+        str,
+        typer.Option(envvar="scenario_definitions", help="Scenario definitions file or URL."),
+    ] = "scenario-definitions.yaml",
+) -> None:
+    """Trigger tests on an openQA instance testing openQA itself."""
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
+    config = Config(
+        src_project=src_project,
+        target_host=target_host,
+        target_host_proto=target_host_proto,
+        dry_run=dry_run,
+        tw_openqa_host=tw_openqa_host,
+        tw_group_id=tw_group_id,
+        openqa_cli=openqa_cli,
+        arch=arch,
+        machine=machine,
+        build_tag=build_tag,
+        client_prefix=client_prefix,
+        flavor=flavor,
+        version=version,
+        full_run=full_run,
+        full_run_args=full_run_args,
+        group_id=group_id,
+        osc=osc,
+        staging_project=staging_project,
+        dst_project=dst_project,
+        scenario_definitions=scenario_definitions,
+    )
+    raise typer.Exit(code=Trigger(config).run())
+
+
+if __name__ == "__main__":  # pragma: no cover
+    app()
