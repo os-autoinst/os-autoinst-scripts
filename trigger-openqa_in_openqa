@@ -20,9 +20,10 @@ full_run=${FULL:-}
 full_run_args=${full_run_args:-}
 group_id="${group_id:-"openQA"}"
 osc=${osc:-retry -e -- osc}
-src_project=${src_project:-devel:openQA}
-staging_project=${staging_project:-${src_project}:testing}
-dst_project=${dst_project:-${src_project}:tested}
+src_project=${src_project:-}
+staging_project=${staging_project:-${src_project:+${src_project}:testing}}
+dst_project=${dst_project:-${src_project:+${src_project}:tested}}
+released_packages=()
 scenario_definitions="${scenario_definitions:-"scenario-definitions.yaml"}"
 XMLSTARLET=$(command -v xmlstarlet || true)
 [[ -n $XMLSTARLET ]] || (echo "Need xmlstarlet" >&2 && exit 1)
@@ -45,6 +46,31 @@ EOF
     exit "$1"
 }
 
+require_explicit_config() {
+    if [[ -z ${src_project:-} ]]; then
+        echo "ERROR: src_project must be set explicitly via the 'src_project' environment variable" >&2
+        return 1
+    fi
+}
+
+cleanup_released_packages() {
+    local project=$1
+    if [[ ${#released_packages[@]} -eq 0 ]]; then
+        log-warn "Not cleaning up '$project' as this run did not release any packages"
+        return 0
+    fi
+    local args=()
+    for package in "${released_packages[@]}"; do
+        args+=(--package "$package")
+    done
+    log-info "Cleaning up packages released by this run from '$project': ${released_packages[*]}"
+    if [[ $dry_run == 1 ]]; then
+        log-info "[dry-run] Would execute: cleanup-obs-project --force ${args[*]} $project"
+        return 0
+    fi
+    OSC="$osc" cleanup-obs-project --force "${args[@]}" "$project"
+}
+
 main() {
     opts=$(getopt -o h -l help -n "$0" -- "$@") || usage 1
     eval set -- "$opts"
@@ -58,6 +84,7 @@ main() {
             *) break ;;
         esac
     done
+    require_explicit_config || return 1
     [[ $dry_run == 1 ]] && client_prefix="echo" osc="echo $osc"
     local qcow build rc=0
     download_latest_published_tumbleweed_image
@@ -72,7 +99,7 @@ main() {
         if [[ $rc != 0 ]]; then
             # clean staging project in case the snapshot creation failed so we don't leave the staging project in an intermediate state
             # note: This is best-effort as it might fail as well if the problem is OBS being down (for long enough so retries didn't help).
-            cleanup-obs-project "$staging_project" 'I am sure'
+            cleanup_released_packages "$staging_project" || log-warn "Failed to clean up packages released by this run"
             return "$rc"
         fi
     fi
@@ -133,6 +160,7 @@ sync_changesrevision() {
 
 create_devel_openqa_snapshot() {
     local auto_submit_packages staged_packages dst_rev
+    released_packages=()
     auto_submit_packages=$(list_packages "$dst_project")
     # A failure of 'osc ls' must not be mistaken for an empty project, otherwise
     # we would release over a snapshot another pipeline is still testing.
@@ -156,7 +184,7 @@ create_devel_openqa_snapshot() {
         state=$($osc results -r openSUSE_Tumbleweed -a x86_64 --no-multibuild "$src_project" "$package")
         if grep -q -v 'succeeded\|disabled' <<< "$state"; then
             echo -e "Package $package is not yet ready for release\n$state" | tee job_post_skip_submission
-            delete_packages_from_obs_project "$staging_project"
+            cleanup_released_packages "$staging_project" || log-warn "Failed to clean up packages released by this run"
             # The staging project has just been emptied again so the tests must
             # not be pointed at it
             staging_project=$src_project
@@ -171,6 +199,7 @@ create_devel_openqa_snapshot() {
         fi
         sync_changesrevision "$src_project" "$package" "$dst_rev"
         create_snapshots "$package"
+        released_packages+=("$package")
     done
     log-info "Wait until all packages are published under $staging_project"
     $osc prjresults --watch --xml -r openSUSE_Tumbleweed -a x86_64 "$staging_project"

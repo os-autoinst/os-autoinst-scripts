@@ -17,6 +17,7 @@ import sys
 from typing import TYPE_CHECKING, Any
 
 import pytest
+import typer
 
 if TYPE_CHECKING:
     from pytest_mock import MockerFixture
@@ -42,6 +43,9 @@ def test_is_transient_osc_error() -> None:
 
     exc_404 = subprocess.CalledProcessError(1, "osc", stderr="HTTP Error 404: Not Found")
     assert auto_submit.is_transient_osc_error(exc_404) is False
+
+    exc_stdout = subprocess.CalledProcessError(1, "osc", output="HTTP Error 502: Bad Gateway")
+    assert auto_submit.is_transient_osc_error(exc_stdout) is True
 
 
 def test_get_obs_sr_id(mocker: MockerFixture) -> None:
@@ -576,6 +580,15 @@ def test_get_packages_to_submit_osc(mocker: MockerFixture) -> None:
     mock_run.assert_called_once_with(["osc", "ls", "dst"], dry_run=True, mutating=False)
 
 
+def test_get_packages_to_submit_osc_failure(mocker: MockerFixture, caplog: pytest.LogCaptureFixture) -> None:
+    mocker.patch.dict("os.environ", {}, clear=True)
+    mocker.patch("auto_submit.run_osc_cmd", side_effect=subprocess.CalledProcessError(1, ["osc", "ls"]))
+    with caplog.at_level("WARNING"):
+        res = auto_submit._get_packages_to_submit("dst", "osc", dry_run=False)
+    assert res == []
+    assert "Failed to list packages from dst" in caplog.text
+
+
 @pytest.mark.parametrize(
     ("verbose", "quiet", "expected_level"),
     [
@@ -587,15 +600,27 @@ def test_get_packages_to_submit_osc(mocker: MockerFixture) -> None:
     ],
 )
 def test_main_logging(mocker: MockerFixture, verbose: int, quiet: int, expected_level: int) -> None:
-    mocker.patch("auto_submit._run_submissions")
+    mock_run_submissions = mocker.patch("auto_submit._run_submissions")
     mock_basic_config = mocker.patch("logging.basicConfig")
-    auto_submit.main(verbose=verbose, quiet=quiet)
+    auto_submit.main(src_project="devel:openQA", verbose=verbose, quiet=quiet)
     mock_basic_config.assert_called_with(level=expected_level, format="%(levelname)s: %(message)s", force=True)
+    mock_run_submissions.assert_called_once()
+
+
+def test_main_requires_src_project(mocker: MockerFixture, caplog: pytest.LogCaptureFixture) -> None:
+    mocker.patch("auto_submit._run_submissions")
+    mocker.patch("logging.basicConfig")
+    with caplog.at_level("ERROR"), pytest.raises(typer.Exit) as exc:
+        auto_submit.main(src_project="")
+    assert exc.value.exit_code == 2
+    assert "src_project must be set explicitly" in caplog.text
 
 
 def test_run_submissions_force(mocker: MockerFixture) -> None:
-    mock_run = mocker.patch("subprocess.run")
-    mock_exists = mocker.patch("auto_submit.pathlib.Path.exists", return_value=True)
+    mock_cleanup = mocker.patch("auto_submit.delete_packages_from_obs_project")
+    mocker.patch("auto_submit.list_packages", return_value=["pkg1"])
+    mock_osc = mocker.patch("auto_submit.run_osc_cmd")
+    mocker.patch("auto_submit.pathlib.Path.exists", return_value=True)
     mock_unlink = mocker.patch("auto_submit.pathlib.Path.unlink")
     mocker.patch("auto_submit._get_packages_to_submit", return_value=["pkg1"])
     mocker.patch("auto_submit.AutoSubmitter")
@@ -619,11 +644,112 @@ def test_run_submissions_force(mocker: MockerFixture) -> None:
     )
 
     mock_unlink.assert_called_once()
-    mock_run.assert_any_call(
-        ["cleanup-obs-project", "devel:openQA:testing", "I am sure"],
-        capture_output=False,
-        text=False,
-        check=True,
+    mock_osc.assert_called_once()
+    assert mock_cleanup.call_count == 1
+    for call in mock_cleanup.call_args_list:
+        assert call.args[0] == "devel:openQA:testing"
+        assert call.kwargs["dry_run"] is False
+        assert callable(call.kwargs["runner"])
+
+
+def test_cleanup_obs_project_ignores_unset_project(mocker: MockerFixture) -> None:
+    mock_cleanup = mocker.patch("auto_submit.delete_packages_from_obs_project")
+    for project in ("", "none"):
+        auto_submit._cleanup_obs_project(project, "osc", dry_run=False)
+    mock_cleanup.assert_not_called()
+
+
+def test_cleanup_obs_project_logs_failure(mocker: MockerFixture, caplog: pytest.LogCaptureFixture) -> None:
+    mocker.patch("auto_submit.list_packages", return_value=["openQA"])
+    mocker.patch(
+        "auto_submit.delete_packages_from_obs_project",
+        side_effect=subprocess.CalledProcessError(1, ["osc", "rdelete"]),
+    )
+    with caplog.at_level("WARNING"):
+        auto_submit._cleanup_obs_project("devel:openQA:testing", "osc", dry_run=False)
+    assert "cleanup of OBS project 'devel:openQA:testing' failed" in caplog.text
+
+
+def test_cleanup_obs_project_dry_run_lists_read_only_and_previews_deletes(
+    mocker: MockerFixture, caplog: pytest.LogCaptureFixture
+) -> None:
+    mock_osc = mocker.patch(
+        "auto_submit.run_osc_cmd",
+        return_value=subprocess.CompletedProcess(["osc"], 0, stdout="openQA\nos-autoinst\n"),
+    )
+    with caplog.at_level("INFO"):
+        auto_submit._cleanup_obs_project("devel:openQA:testing", "osc", dry_run=True)
+    mock_osc.assert_called_once_with(["osc", "ls", "devel:openQA:testing"], dry_run=True, mutating=False)
+    assert "[dry-run] Would execute: osc rdelete -m Cleaning up openQA" in caplog.text
+    assert "[dry-run] Would execute: osc rdelete -m Cleaning up os-autoinst" in caplog.text
+
+
+def test_cleanup_obs_project_deletes_with_mutating_runner(
+    mocker: MockerFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("BUILD_TAG", raising=False)
+    mock_osc = mocker.patch(
+        "auto_submit.run_osc_cmd",
+        return_value=subprocess.CompletedProcess(["osc"], 0, stdout="openQA\n"),
+    )
+    auto_submit._cleanup_obs_project("devel:openQA:testing", "osc", dry_run=False)
+    assert mock_osc.call_args_list[0].args == (["osc", "ls", "devel:openQA:testing"],)
+    assert mock_osc.call_args_list[0].kwargs == {"dry_run": False, "mutating": False}
+    assert mock_osc.call_args_list[1].args == (
+        [
+            "osc",
+            "rdelete",
+            "-m",
+            "Cleaning up openQA to allow triggering new jobs (manual)",
+            "devel:openQA:testing",
+            "openQA",
+        ],
+    )
+    assert mock_osc.call_args_list[1].kwargs == {"dry_run": False, "mutating": True}
+
+
+def test_run_submissions_cleans_up_explicit_staging_project(
+    mocker: MockerFixture, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    mock_cleanup = mocker.patch("auto_submit.delete_packages_from_obs_project")
+    mock_osc = mocker.patch("auto_submit.run_osc_cmd")
+    mock_submitter = mocker.patch("auto_submit.AutoSubmitter")
+    instance = mock_submitter.return_value
+    instance.handle_auto_submit.return_value = True
+    instance.failed_packages = []
+
+    auto_submit._run_submissions(
+        src_project="devel:openQA",
+        dst_project="devel:openQA:tested",
+        staging_project="custom:staging",
+        submit_target="none",
+        dry_run=False,
+        force=False,
+        work_dir=tmp_path,
+        osc_poll_interval=2,
+        osc_build_start_poll_tries=90,
+        throttle_days=2,
+        throttle_days_leap_16=7,
+        git_user="test",
+        submit_target_extra="none",
+        packages="pkg1",
+        skip_wait_for_build=False,
+        cleanup_dir=True,
+    )
+
+    mock_cleanup.assert_not_called()
+    mock_osc.assert_called_once_with(
+        [
+            "osc",
+            "rdelete",
+            "-m",
+            "Cleaning up pkg1 from custom:staging for next submission",
+            "custom:staging",
+            "pkg1",
+        ],
+        dry_run=False,
+        mutating=True,
     )
 
 
@@ -1415,7 +1541,7 @@ def test_run_submissions_defaults_for_tested_src_project(
     mocker: MockerFixture, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.chdir(tmp_path)
-    mock_run = mocker.patch("auto_submit.subprocess.run")
+    mock_cleanup = mocker.patch("auto_submit.delete_packages_from_obs_project")
     mock_submitter = mocker.patch("auto_submit.AutoSubmitter")
     instance = mock_submitter.return_value
     instance.handle_auto_submit.return_value = True
@@ -1445,9 +1571,38 @@ def test_run_submissions_defaults_for_tested_src_project(
     assert kwargs["src_project"] == "devel:openQA:tested"
     assert kwargs["dst_project"] == "devel:openQA:tested"
     assert kwargs["staging_project"] == "none"
-    mock_run.assert_called_once_with(
-        ["cleanup-obs-project", "devel:openQA:testing", "I am sure"],
-        capture_output=False,
-        text=False,
-        check=True,
+    mock_cleanup.assert_not_called()
+
+
+def test_run_submissions_skips_cleanup_when_staging_equals_src(
+    mocker: MockerFixture, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    mock_cleanup = mocker.patch("auto_submit.delete_packages_from_obs_project")
+    mock_osc = mocker.patch("auto_submit.run_osc_cmd")
+    mock_submitter = mocker.patch("auto_submit.AutoSubmitter")
+    instance = mock_submitter.return_value
+    instance.handle_auto_submit.return_value = True
+    instance.failed_packages = []
+
+    auto_submit._run_submissions(
+        src_project="devel:openQA",
+        dst_project="devel:openQA:tested",
+        staging_project="devel:openQA",
+        submit_target="none",
+        dry_run=False,
+        force=True,
+        work_dir=tmp_path,
+        osc_poll_interval=2,
+        osc_build_start_poll_tries=90,
+        throttle_days=2,
+        throttle_days_leap_16=7,
+        git_user="test",
+        submit_target_extra="none",
+        packages="pkg1",
+        skip_wait_for_build=False,
+        cleanup_dir=True,
     )
+
+    mock_cleanup.assert_not_called()
+    mock_osc.assert_not_called()

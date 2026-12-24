@@ -2,10 +2,12 @@
 
 source test/init
 
-plan tests 11
+plan tests 18
 dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 
+src_project=devel:openQA
 source "$dir/../trigger-openqa_in_openqa"
+cleanup-obs-project() { printf 'CLEANUP %s\n' "$*"; }
 
 tmpdir=$(mktemp -d)
 trap 'rm -rf "$tmpdir"' EXIT
@@ -59,7 +61,6 @@ mock_osc_not_ready() {
             touch "$released_file"
             echo "RELEASE $*"
             ;;
-        rdelete) echo "RDELETE $4 $5" ;;
         *) return 1 ;;
     esac
 }
@@ -68,6 +69,26 @@ run create_devel_openqa_snapshot
 is "$rc" 0 "create_devel_openqa_snapshot succeeds when a package is not ready"
 has "$got" "RELEASE release --no-delay --target-project devel:openQA:testing" "releases packages which are ready"
 hasnt "$got" "RELEASE release --no-delay --target-project devel:openQA:testing --target-repository=openSUSE_Tumbleweed -r openSUSE_Tumbleweed -a x86_64 devel:openQA os-autoinst" "does not release packages which are not ready"
-has "$got" "RDELETE devel:openQA:testing openQA" "rolls back the packages released by this run"
+has "$got" "CLEANUP --force --package openQA devel:openQA:testing" "rolls back only the packages released by this run"
 is "$staging_project" "devel:openQA" "tests are triggered from the source project instead of the emptied staging project"
 has "$(cat job_post_skip_submission)" "not yet ready for release" "writes the skip reason for the submission"
+
+saved_src_project=$src_project
+src_project=
+run require_explicit_config
+is "$rc" 1 "rejects missing src_project"
+has "$got" "src_project must be set explicitly" "explains that src_project must be set explicitly"
+src_project=$saved_src_project
+
+released_packages=()
+run cleanup_released_packages devel:openQA:testing
+is "$rc" 0 "skips cleanup when this run released no packages"
+has "$got" "Not cleaning up 'devel:openQA:testing'" "logs why cleanup is skipped"
+
+released_packages=(openQA)
+dry_run=1
+run cleanup_released_packages devel:openQA:testing
+is "$rc" 0 "skips deletion in dry-run mode"
+has "$got" "[dry-run] Would execute: cleanup-obs-project --force --package openQA devel:openQA:testing" "prints the cleanup command in dry-run mode"
+hasnt "$got" "CLEANUP" "does not invoke cleanup-obs-project in dry-run mode"
+unset dry_run
