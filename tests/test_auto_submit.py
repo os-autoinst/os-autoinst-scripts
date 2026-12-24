@@ -44,6 +44,9 @@ def test_is_transient_osc_error() -> None:
     exc_404 = subprocess.CalledProcessError(1, "osc", stderr="HTTP Error 404: Not Found")
     assert auto_submit.is_transient_osc_error(exc_404) is False
 
+    exc_stdout = subprocess.CalledProcessError(1, "osc", output="HTTP Error 502: Bad Gateway")
+    assert auto_submit.is_transient_osc_error(exc_stdout) is True
+
 
 def test_get_obs_sr_id(mocker: MockerFixture) -> None:
     mock_run = mocker.patch("auto_submit.run_osc_cmd")

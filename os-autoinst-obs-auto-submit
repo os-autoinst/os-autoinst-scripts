@@ -63,7 +63,8 @@ throttle_variables = {
 
 def get_err_msg(e: subprocess.CalledProcessError) -> str:
     """Get error message from CalledProcessError."""
-    return e.stderr.strip() if e.stderr else str(e)
+    detail = "\n".join(text.strip() for text in (e.stdout, e.stderr) if text and text.strip())
+    return detail or str(e)
 
 
 def is_transient_osc_error(exc: BaseException) -> bool:
