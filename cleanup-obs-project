@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import logging
 import subprocess
 from typing import Annotated
 
@@ -31,6 +32,7 @@ def main(
     package: Annotated[list[str] | None, typer.Option("--package", help="Limit deletion to named packages.")] = None,
 ) -> None:
     """Delete packages of an OBS project after explicit confirmation."""
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
     if confirmation is not None and force:
         typer.secho("ERROR: unexpected confirmation argument with --force", fg=typer.colors.RED, err=True)
         raise typer.Exit(code=2)

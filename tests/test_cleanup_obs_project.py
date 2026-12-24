@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import importlib.machinery
 import importlib.util
+import logging
 import pathlib
 import subprocess
 import sys
@@ -109,6 +110,20 @@ def test_force_deletes_packages_with_attribution(mocker: MockerFixture) -> None:
         "devel:openQA:testing",
         "os-autoinst",
     ]
+
+
+def test_force_reports_deleted_packages(mocker: MockerFixture, caplog: pytest.LogCaptureFixture) -> None:
+    mock_basic_config = mocker.patch("logging.basicConfig")
+    mock_run = mocker.patch("common.obs.subprocess.run")
+    mock_run.side_effect = [
+        subprocess.CompletedProcess(["osc"], 0, stdout="openQA\n"),
+        subprocess.CompletedProcess(["osc"], 0),
+    ]
+    with caplog.at_level(logging.INFO):
+        result = runner.invoke(cleanup_obs.app, ["--force", "devel:openQA:testing"])
+    assert result.exit_code == 0
+    mock_basic_config.assert_called_once_with(level=logging.INFO, format="%(levelname)s: %(message)s")
+    assert "Deleting openQA from devel:openQA:testing" in caplog.text
 
 
 def test_force_with_explicit_packages_skips_listing(mocker: MockerFixture) -> None:
