@@ -220,6 +220,29 @@ def test_main_flow_logs_cleanup_failure(
     assert pathlib.Path("job_post_skip_submission").read_text(encoding="utf8") == '{"failed_jobs": [1]}'
 
 
+def test_cleanup_staging_project_logs_stderr(
+    mocker: MockerFixture, monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    mocker.patch(
+        "monitor_job.delete_packages_from_obs_project",
+        side_effect=subprocess.CalledProcessError(1, ["osc", "rdelete"], stderr="denied\n"),
+    )
+    with caplog.at_level(logging.ERROR):
+        monitor_job._cleanup_staging_project("devel:openQA:testing", "osc")
+    assert "Failed to clean up OBS project 'devel:openQA:testing': denied" in caplog.text
+
+
+def test_cleanup_staging_project_logs_other_errors(
+    mocker: MockerFixture, monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    mocker.patch("monitor_job.delete_packages_from_obs_project", side_effect=OSError("disk full"))
+    with caplog.at_level(logging.ERROR):
+        monitor_job._cleanup_staging_project("devel:openQA:testing", "osc")
+    assert "Failed to clean up OBS project 'devel:openQA:testing': disk full" in caplog.text
+
+
 @pytest.mark.parametrize(
     ("pkg", "comment_obs"),
     [("pkg", ""), ("pkg", "1")],

@@ -152,6 +152,14 @@ def test_delete_packages_dry_run_does_not_call(mocker: MockerFixture) -> None:
     mock_run.assert_not_called()
 
 
+def test_list_packages_logs_stderr_of_failed_command(mocker: MockerFixture, caplog: pytest.LogCaptureFixture) -> None:
+    mock_run = mocker.patch("common.obs.subprocess.run")
+    mock_run.side_effect = subprocess.CalledProcessError(1, ["osc", "ls"], stderr="project not found\n")
+    with caplog.at_level("ERROR"), pytest.raises(subprocess.CalledProcessError):
+        obs.list_packages("devel:openQA:testing")
+    assert "Command 'osc ls devel:openQA:testing' failed: project not found" in caplog.text
+
+
 def test_delete_packages_propagates_delete_failure(mocker: MockerFixture) -> None:
     mock_run = mocker.patch("common.obs.subprocess.run")
     mock_run.side_effect = subprocess.CalledProcessError(1, ["osc", "rdelete"])

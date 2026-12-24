@@ -28,7 +28,12 @@ def osc_command(osc_cmd_str: str | None = None) -> list[str]:
 def _run_checked(cmd: list[str], runner: OscRunner | None) -> subprocess.CompletedProcess[str]:
     if runner is not None:
         return runner(cmd)
-    return subprocess.run(cmd, check=True, capture_output=True, text=True)
+    try:
+        return subprocess.run(cmd, check=True, capture_output=True, text=True)
+    except subprocess.CalledProcessError as e:
+        if e.stderr:
+            log.exception("Command '%s' failed: %s", " ".join(cmd), e.stderr.strip())
+        raise
 
 
 def list_packages(

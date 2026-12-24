@@ -238,7 +238,8 @@ def _cleanup_staging_project(staging_project: str, osc_cmd_str: str) -> None:
     try:
         delete_packages_from_obs_project(staging_project, osc_cmd_str, runner=run_osc_cmd)
     except (subprocess.SubprocessError, OSError) as e:
-        log.error("Failed to clean up OBS project '%s': %s", staging_project, e)
+        detail = get_err_msg(e) if isinstance(e, subprocess.CalledProcessError) else str(e)
+        log.error("Failed to clean up OBS project '%s': %s", staging_project, detail)
 
 
 app = typer.Typer(add_completion=False)
