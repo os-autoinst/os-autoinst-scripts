@@ -1561,3 +1561,37 @@ def test_run_submissions_defaults_for_tested_src_project(
     assert kwargs["dst_project"] == "devel:openQA:tested"
     assert kwargs["staging_project"] == "none"
     mock_cleanup.assert_not_called()
+
+
+def test_run_submissions_skips_cleanup_when_staging_equals_src(
+    mocker: MockerFixture, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    mock_cleanup = mocker.patch("auto_submit.delete_packages_from_obs_project")
+    mock_osc = mocker.patch("auto_submit.run_osc_cmd")
+    mock_submitter = mocker.patch("auto_submit.AutoSubmitter")
+    instance = mock_submitter.return_value
+    instance.handle_auto_submit.return_value = True
+    instance.failed_packages = []
+
+    auto_submit._run_submissions(
+        src_project="devel:openQA",
+        dst_project="devel:openQA:tested",
+        staging_project="devel:openQA",
+        submit_target="none",
+        dry_run=False,
+        force=True,
+        work_dir=tmp_path,
+        osc_poll_interval=2,
+        osc_build_start_poll_tries=90,
+        throttle_days=2,
+        throttle_days_leap_16=7,
+        git_user="test",
+        submit_target_extra="none",
+        packages="pkg1",
+        skip_wait_for_build=False,
+        cleanup_dir=True,
+    )
+
+    mock_cleanup.assert_not_called()
+    mock_osc.assert_not_called()
