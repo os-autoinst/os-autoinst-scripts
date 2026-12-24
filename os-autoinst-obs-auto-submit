@@ -28,7 +28,7 @@ import httpx
 import tenacity
 import typer
 
-from common.obs import delete_packages_from_obs_project
+from common.obs import delete_packages_from_obs_project, list_packages
 
 
 class CommitResult(Enum):
@@ -1116,11 +1116,17 @@ def _cleanup_obs_project(obs_project: str, osc_cmd_str: str, *, dry_run: bool) -
     if not obs_project or obs_project == "none":
         return
     try:
+        packages = list_packages(
+            obs_project,
+            osc_cmd_str,
+            runner=lambda cmd: run_osc_cmd(cmd, dry_run=dry_run, mutating=False),
+        )
         delete_packages_from_obs_project(
             obs_project,
             osc_cmd_str,
+            packages=packages,
             dry_run=dry_run,
-            runner=lambda cmd: run_osc_cmd(cmd, mutating=True),
+            runner=lambda cmd: run_osc_cmd(cmd, dry_run=dry_run, mutating=True),
         )
     except (subprocess.SubprocessError, OSError) as e:
         log.warning("cleanup of OBS project '%s' failed: %s", obs_project, e)
