@@ -47,7 +47,6 @@ main_requires:
   retry:
   sed:
   sudo:
-  xmlstarlet:
   yq:
   iputils:
 test_requires:

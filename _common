@@ -256,17 +256,6 @@ list_packages() {
     printf '%s\n' "$output" | grep -v '\-test$'
 }
 
-delete_packages_from_obs_project() {
-    log-info "delete_packages_from_obs_project()"
-    local obs_project=$1
-    local packages
-    packages=$(list_packages "$obs_project") || true # osc ls returns non-zero return code for empty projects
-    for package in $packages; do
-        log-info "Deleting $package from $obs_project"
-        $osc rdelete -m "Cleaning up $package to allow triggering new jobs" "$obs_project" "$package"
-    done
-}
-
 last_revision() {
     log-debug "last_revision $*"
     local project=$1

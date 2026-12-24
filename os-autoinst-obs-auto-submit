@@ -28,6 +28,8 @@ import httpx
 import tenacity
 import typer
 
+from common.obs import delete_packages_from_obs_project, list_packages
+
 
 class CommitResult(Enum):
     """Result of committing local changes."""
@@ -61,7 +63,8 @@ throttle_variables = {
 
 def get_err_msg(e: subprocess.CalledProcessError) -> str:
     """Get error message from CalledProcessError."""
-    return e.stderr.strip() if e.stderr else str(e)
+    detail = "\n".join(text.strip() for text in (e.stdout, e.stderr) if text and text.strip())
+    return detail or str(e)
 
 
 def is_transient_osc_error(exc: BaseException) -> bool:
@@ -1092,22 +1095,38 @@ def _get_packages_to_submit(dst_project: str, osc_cmd_str: str, *, dry_run: bool
     if packages_env:
         return packages_env.split()
 
-    cmd_ls = [*shlex.split(osc_cmd_str), "ls", dst_project]
     try:
-        res_ls = run_osc_cmd(cmd_ls, dry_run=dry_run, mutating=False)
-        auto_submit_packages = []
-        for line in res_ls.stdout.splitlines():
-            pkg = line.strip()
-            if pkg and not pkg.endswith("-test"):
-                auto_submit_packages.append(pkg)
+        return list_packages(
+            dst_project,
+            osc_cmd_str,
+            runner=lambda cmd: run_osc_cmd(cmd, dry_run=dry_run, mutating=False),
+        )
     except (subprocess.SubprocessError, OSError) as e:
         log.warning("Failed to list packages from %s: %s", dst_project, e)
         return []
-    else:
-        return auto_submit_packages
 
 
 app = typer.Typer(add_completion=False)
+
+
+def _cleanup_obs_project(obs_project: str, osc_cmd_str: str, *, dry_run: bool) -> None:
+    if not obs_project or obs_project == "none":
+        return
+    try:
+        packages = list_packages(
+            obs_project,
+            osc_cmd_str,
+            runner=lambda cmd: run_osc_cmd(cmd, dry_run=dry_run, mutating=False),
+        )
+        delete_packages_from_obs_project(
+            obs_project,
+            osc_cmd_str,
+            packages=packages,
+            dry_run=dry_run,
+            runner=lambda cmd: run_osc_cmd(cmd, dry_run=dry_run, mutating=True),
+        )
+    except (subprocess.SubprocessError, OSError) as e:
+        log.warning("cleanup of OBS project '%s' failed: %s", obs_project, e)
 
 
 def _run_submissions(  # ruff: ignore[complex-structure, too-many-branches, too-many-parameters, too-many-locals, too-many-statements]
@@ -1135,6 +1154,7 @@ def _run_submissions(  # ruff: ignore[complex-structure, too-many-branches, too-
         dst_project = src_project if src_project.endswith(":tested") else f"{src_project}:tested"
     if not staging_project:
         staging_project = "none" if src_project.endswith(":tested") else f"{src_project}:testing"
+    used_staging_project = staging_project not in {"none", src_project}
 
     prefix = os.environ.get("PREFIX", "")
     osc_cmd_str = os.environ.get("OSC", "")
@@ -1159,16 +1179,9 @@ def _run_submissions(  # ruff: ignore[complex-structure, too-many-branches, too-
             if not dry_run:
                 skip_file.unlink()
 
-        if staging_project and staging_project not in {"none", src_project}:
+        if used_staging_project:
             log.info("Force mode enabled: cleaning up staging project '%s' upfront", staging_project)
-            cleanup_cmd = ["cleanup-obs-project", staging_project, "I am sure"]
-            if dry_run:
-                log.info("[dry-run] Would execute: %s", " ".join(cleanup_cmd))
-            else:
-                try:
-                    _run_cmd(cleanup_cmd, check=True)
-                except (subprocess.SubprocessError, OSError) as e:
-                    log.warning("cleanup-obs-project upfront failed: %s", e)
+            _cleanup_obs_project(staging_project, osc_cmd_str, dry_run=dry_run)
 
     skip_file = pathlib.Path("job_post_skip_submission")
     if skip_file.exists() and not force:
@@ -1187,7 +1200,7 @@ def _run_submissions(  # ruff: ignore[complex-structure, too-many-branches, too-
     # Submit packages using TMPDIR
     must_cleanup_staging = False
     actual_src_project = src_project
-    if staging_project and staging_project not in {"none", src_project}:
+    if used_staging_project:
         actual_src_project = staging_project
         must_cleanup_staging = True
 
@@ -1255,21 +1268,10 @@ def _run_submissions(  # ruff: ignore[complex-structure, too-many-branches, too-
 
     os.chdir(original_dir)
 
-    # Cleanup obs project
-    if (force or not pathlib.Path("job_post_skip_submission").exists()) and not no_push:
-        cleanup_cmd = ["cleanup-obs-project", "devel:openQA:testing", "I am sure"]
-        if dry_run:
-            log.info("[dry-run] Would execute: %s", " ".join(cleanup_cmd))
-        else:
-            try:
-                _run_cmd(cleanup_cmd, check=True)
-            except (subprocess.SubprocessError, OSError) as e:
-                log.warning("cleanup-obs-project failed: %s", e)
-
 
 @app.command()
 def main(  # ruff: ignore[too-many-parameters, too-many-positional-parameters]
-    src_project: Annotated[str, typer.Option(envvar="src_project")] = "devel:openQA",
+    src_project: Annotated[str, typer.Option(envvar="src_project")] = "",
     dst_project: Annotated[str, typer.Option(envvar="dst_project")] = "",
     staging_project: Annotated[str, typer.Option(envvar="staging_project")] = "",
     submit_target: Annotated[str, typer.Option(envvar="submit_target")] = "openSUSE:Factory",
@@ -1302,6 +1304,9 @@ def main(  # ruff: ignore[too-many-parameters, too-many-positional-parameters]
     # base level INFO is at levels.index(logging.INFO). Increment/decrement moves the index.
     idx = max(0, min(len(levels) - 1, levels.index(logging.INFO) + verbosity))
     logging.basicConfig(level=levels[idx], format="%(levelname)s: %(message)s", force=True)
+    if not src_project:
+        log.error("src_project must be set explicitly via --src-project or src_project environment variable")
+        raise typer.Exit(code=2)
     _run_submissions(
         src_project=src_project,
         dst_project=dst_project,

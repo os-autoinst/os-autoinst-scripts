@@ -20,7 +20,7 @@ jobs:
       - name: Setup enviroment
         run: uv sync --locked --extra dev
       - run: |
-          sudo apt-get install cpanminus html-xml-utils xmlstarlet
+          sudo apt-get install cpanminus html-xml-utils
           sudo cpanm -n -M https://cpan.metacpan.org --installdeps .
       - name: unit- and integration tests
         run: uv run --locked make test-unit
