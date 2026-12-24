@@ -577,6 +577,15 @@ def test_get_packages_to_submit_osc(mocker: MockerFixture) -> None:
     mock_run.assert_called_once_with(["osc", "ls", "dst"], dry_run=True, mutating=False)
 
 
+def test_get_packages_to_submit_osc_failure(mocker: MockerFixture, caplog: pytest.LogCaptureFixture) -> None:
+    mocker.patch.dict("os.environ", {}, clear=True)
+    mocker.patch("auto_submit.run_osc_cmd", side_effect=subprocess.CalledProcessError(1, ["osc", "ls"]))
+    with caplog.at_level("WARNING"):
+        res = auto_submit._get_packages_to_submit("dst", "osc", dry_run=False)
+    assert res == []
+    assert "Failed to list packages from dst" in caplog.text
+
+
 @pytest.mark.parametrize(
     ("verbose", "quiet", "expected_level"),
     [

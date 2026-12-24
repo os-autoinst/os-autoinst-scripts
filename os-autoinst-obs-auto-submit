@@ -1094,19 +1094,15 @@ def _get_packages_to_submit(dst_project: str, osc_cmd_str: str, *, dry_run: bool
     if packages_env:
         return packages_env.split()
 
-    cmd_ls = [*shlex.split(osc_cmd_str), "ls", dst_project]
     try:
-        res_ls = run_osc_cmd(cmd_ls, dry_run=dry_run, mutating=False)
-        auto_submit_packages = []
-        for line in res_ls.stdout.splitlines():
-            pkg = line.strip()
-            if pkg and not pkg.endswith("-test"):
-                auto_submit_packages.append(pkg)
+        return list_packages(
+            dst_project,
+            osc_cmd_str,
+            runner=lambda cmd: run_osc_cmd(cmd, dry_run=dry_run, mutating=False),
+        )
     except (subprocess.SubprocessError, OSError) as e:
         log.warning("Failed to list packages from %s: %s", dst_project, e)
         return []
-    else:
-        return auto_submit_packages
 
 
 app = typer.Typer(add_completion=False)
