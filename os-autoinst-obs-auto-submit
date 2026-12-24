@@ -1199,7 +1199,7 @@ def _run_submissions(  # ruff: ignore[complex-structure, too-many-branches, too-
     # Submit packages using TMPDIR
     must_cleanup_staging = False
     actual_src_project = src_project
-    if staging_project and staging_project not in {"none", src_project}:
+    if used_staging_project:
         actual_src_project = staging_project
         must_cleanup_staging = True
 
