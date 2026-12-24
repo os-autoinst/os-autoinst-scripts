@@ -25,7 +25,9 @@ def clean_osc_env(monkeypatch: pytest.MonkeyPatch) -> None:
     ("osc_cmd_str", "env", "expected"),
     [
         ("retry -- osc", {}, ["retry", "--", "osc"]),
+        ("retry -- osc", {"OSC": "env osc"}, ["retry", "--", "osc"]),
         (None, {"OSC": "custom osc"}, ["custom", "osc"]),
+        (None, {"OSC": "custom osc", "PREFIX": "pre"}, ["custom", "osc"]),
         (None, {"PREFIX": "pre"}, ["pre", "osc"]),
         (None, {}, ["osc"]),
     ],
