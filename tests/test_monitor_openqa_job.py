@@ -64,6 +64,11 @@ def test_load_job_ids(tmp_path: pathlib.Path, content: str | None, exists: bool,
         assert monitor_job.load_job_ids(str(f)) == expected
 
 
+def test_get_err_msg_includes_stdout_and_stderr() -> None:
+    exc = subprocess.CalledProcessError(1, ["osc"], output="Request:\n  body\n", stderr="detail\n")
+    assert monitor_job.get_err_msg(exc) == "Request:\n  body\ndetail"
+
+
 def test_fetch_job_api() -> None:
     client = MagicMock()
     client.openqa_request.return_value = {"key": "val"}

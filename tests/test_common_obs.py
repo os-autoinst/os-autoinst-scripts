@@ -162,6 +162,14 @@ def test_list_packages_logs_stderr_of_failed_command(mocker: MockerFixture, capl
     assert "Command 'osc ls devel:openQA:testing' failed: project not found" in caplog.text
 
 
+def test_list_packages_logs_stdout_of_failed_command(mocker: MockerFixture, caplog: pytest.LogCaptureFixture) -> None:
+    mock_run = mocker.patch("common.obs.subprocess.run")
+    mock_run.side_effect = subprocess.CalledProcessError(1, ["osc", "ls"], output="HTTP Error 502 Bad Gateway\n")
+    with caplog.at_level("ERROR"), pytest.raises(subprocess.CalledProcessError):
+        obs.list_packages("devel:openQA:testing")
+    assert "Command 'osc ls devel:openQA:testing' failed: HTTP Error 502 Bad Gateway" in caplog.text
+
+
 def test_delete_packages_propagates_delete_failure(mocker: MockerFixture) -> None:
     mock_run = mocker.patch("common.obs.subprocess.run")
     mock_run.side_effect = subprocess.CalledProcessError(1, ["osc", "rdelete"])

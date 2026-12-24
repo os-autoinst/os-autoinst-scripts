@@ -31,8 +31,9 @@ def _run_checked(cmd: list[str], runner: OscRunner | None) -> subprocess.Complet
     try:
         return subprocess.run(cmd, check=True, capture_output=True, text=True)
     except subprocess.CalledProcessError as e:
-        if e.stderr:
-            log.exception("Command '%s' failed: %s", " ".join(cmd), e.stderr.strip())
+        detail = "\n".join(text.strip() for text in (e.stdout, e.stderr) if text and text.strip())
+        if detail:
+            log.exception("Command '%s' failed: %s", " ".join(cmd), detail)
         raise
 
 
