@@ -126,6 +126,18 @@ def test_force_reports_deleted_packages(mocker: MockerFixture, caplog: pytest.Lo
     assert "Deleting openQA from devel:openQA:testing" in caplog.text
 
 
+def test_force_uses_build_tag_for_attribution(mocker: MockerFixture, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("BUILD_TAG", "jenkins-42")
+    mock_run = mocker.patch("common.obs.subprocess.run")
+    mock_run.side_effect = [
+        subprocess.CompletedProcess(["osc"], 0, stdout="openQA\n"),
+        subprocess.CompletedProcess(["osc"], 0),
+    ]
+    result = runner.invoke(cleanup_obs.app, ["--force", "devel:openQA:testing"])
+    assert result.exit_code == 0
+    assert mock_run.call_args_list[1].args[0][3] == "Cleaning up openQA to allow triggering new jobs (jenkins-42)"
+
+
 def test_force_with_explicit_packages_skips_listing(mocker: MockerFixture) -> None:
     mock_run = mocker.patch("common.obs.subprocess.run")
     mock_run.side_effect = [subprocess.CompletedProcess(["osc"], 0), subprocess.CompletedProcess(["osc"], 0)]

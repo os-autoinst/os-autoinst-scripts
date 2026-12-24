@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import subprocess
 from typing import Annotated
 
@@ -49,7 +50,11 @@ def main(
         typer.echo(f"'{project}' contains no packages, nothing to do", err=True)
         return
     try:
-        obs.delete_packages_from_obs_project(project, packages=selected, reason="cleanup-obs-project")
+        obs.delete_packages_from_obs_project(
+            project,
+            packages=selected,
+            reason=os.environ.get("BUILD_TAG") or "cleanup-obs-project",
+        )
     except (subprocess.SubprocessError, OSError) as e:
         typer.secho(f"ERROR: failed to clean up packages of '{project}': {e}", fg=typer.colors.RED, err=True)
         raise typer.Exit(code=1) from e
