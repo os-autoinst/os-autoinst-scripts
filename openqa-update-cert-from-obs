@@ -30,6 +30,7 @@ Systemd Setup (to run the updates regularly):
    $ journalctl --user -u os-autoinst-scripts-update-cert-from-obs@factory-staging.service
 """
 
+import configparser
 import pathlib
 import shlex
 import subprocess
@@ -42,18 +43,19 @@ app = typer.Typer(add_completion=False)
 
 
 def parse_config(config_path: pathlib.Path) -> dict[str, str]:
+    config = configparser.ConfigParser()
+    config.optionxform = str
     try:
-        lines = config_path.read_text(encoding="utf-8").splitlines()
+        read_files = config.read(config_path, encoding="utf-8")
     except Exception as e:
         print(f"Error reading config file {config_path}: {e}", file=sys.stderr)
         raise typer.Exit(code=2) from e
 
-    config_vars = {}
-    for line in map(str.strip, lines):
-        if line and not line.startswith("#") and "=" in line:
-            key, val = line.split("=", 1)
-            config_vars[key.strip()] = val.strip().strip("'\"")
-    return config_vars
+    if not read_files:
+        print(f"Error reading config file {config_path}: Config file not found or empty", file=sys.stderr)
+        raise typer.Exit(code=2)
+
+    return {k: v.strip("'\"") for k, v in config.defaults().items()}
 
 
 @app.command()
