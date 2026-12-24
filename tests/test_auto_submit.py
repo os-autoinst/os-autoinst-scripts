@@ -645,7 +645,7 @@ def test_run_submissions_force(mocker: MockerFixture) -> None:
 
     mock_unlink.assert_called_once()
     mock_osc.assert_called_once()
-    assert mock_cleanup.call_count == 2
+    assert mock_cleanup.call_count == 1
     for call in mock_cleanup.call_args_list:
         assert call.args[0] == "devel:openQA:testing"
         assert call.kwargs["dry_run"] is False
@@ -713,8 +713,7 @@ def test_run_submissions_cleans_up_explicit_staging_project(
 ) -> None:
     monkeypatch.chdir(tmp_path)
     mock_cleanup = mocker.patch("auto_submit.delete_packages_from_obs_project")
-    mocker.patch("auto_submit.list_packages", return_value=["pkg1"])
-    mocker.patch("auto_submit.run_osc_cmd")
+    mock_osc = mocker.patch("auto_submit.run_osc_cmd")
     mock_submitter = mocker.patch("auto_submit.AutoSubmitter")
     instance = mock_submitter.return_value
     instance.handle_auto_submit.return_value = True
@@ -739,10 +738,19 @@ def test_run_submissions_cleans_up_explicit_staging_project(
         cleanup_dir=True,
     )
 
-    mock_cleanup.assert_called_once()
-    assert mock_cleanup.call_args.args[0] == "custom:staging"
-    assert mock_cleanup.call_args.kwargs["packages"] == ["pkg1"]
-    assert mock_cleanup.call_args.kwargs["dry_run"] is False
+    mock_cleanup.assert_not_called()
+    mock_osc.assert_called_once_with(
+        [
+            "osc",
+            "rdelete",
+            "-m",
+            "Cleaning up pkg1 from custom:staging for next submission",
+            "custom:staging",
+            "pkg1",
+        ],
+        dry_run=False,
+        mutating=True,
+    )
 
 
 def test_run_submissions_work_dir_and_no_push(

@@ -1268,10 +1268,6 @@ def _run_submissions(  # ruff: ignore[complex-structure, too-many-branches, too-
 
     os.chdir(original_dir)
 
-    # Cleanup obs project
-    if used_staging_project and not no_push and (force or not pathlib.Path("job_post_skip_submission").exists()):
-        _cleanup_obs_project(staging_project, osc_cmd_str, dry_run=dry_run)
-
 
 @app.command()
 def main(  # ruff: ignore[too-many-parameters, too-many-positional-parameters]
