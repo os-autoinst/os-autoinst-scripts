@@ -57,11 +57,17 @@ line-length = 120
 preview = true
 
 [tool.ruff.lint]
+# Preview rules are selected by exact code so ruff bumps cannot add rules
+explicit-preview-rules = true
 # E, F: Standard pycodestyle and Pyflakes (default flake8)
 # D: pydocstyle (for D100, D101, etc.)
 # Q: flake8-quotes (for Q000)
 # PL: Pylint
 extend-select =[
+    # preview rules relied on by this project and its suppressions
+    "DOC102", "DOC201", "DOC202", "DOC402", "DOC403", "DOC501", "DOC502",
+    "FURB101", "PLC1901", "PLR0904", "PLR0914", "PLW0717", "S404", "S405",
+    "shared-clock-mock", # preview rule without a code in ruff 0.17.7
     "E", "F", "D", "Q", "PL",
     "TD", # https://docs.astral.sh/ruff/rules/#flake8-todos-td
     "W",
