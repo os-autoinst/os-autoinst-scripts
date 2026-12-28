@@ -2,7 +2,7 @@
 
 source test/init
 
-plan tests 11
+plan tests 15
 dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 
 source "$dir/../trigger-openqa_in_openqa"
@@ -71,3 +71,29 @@ hasnt "$got" "RELEASE release --no-delay --target-project devel:openQA:testing -
 has "$got" "RDELETE devel:openQA:testing openQA" "rolls back the packages released by this run"
 is "$staging_project" "devel:openQA" "tests are triggered from the source project instead of the emptied staging project"
 has "$(cat job_post_skip_submission)" "not yet ready for release" "writes the skip reason for the submission"
+
+mock_osc_release_failure() {
+    case "$1" in
+        ls)
+            case "$2" in
+                devel:openQA:tested) printf '%s\n' openQA os-autoinst ;;
+                devel:openQA:testing) ;;
+            esac
+            ;;
+        results) echo -e "openSUSE_Tumbleweed\tx86_64\tsucceeded" ;;
+        release)
+            echo "RELEASE $*"
+            return 1
+            ;;
+        prjresults) echo "PRJRESULTS $*" ;;
+        *) return 1 ;;
+    esac
+}
+rm -f job_post_skip_submission "$released_file"
+staging_project=devel:openQA:testing
+osc=mock_osc_release_failure
+run create_devel_openqa_snapshot
+is "$rc" 1 "create_devel_openqa_snapshot fails when 'osc release' fails"
+has "$got" "Failed to release package 'openQA'" "logs the package which failed to release"
+hasnt "$got" "RELEASE release --no-delay --target-project devel:openQA:testing --target-repository=openSUSE_Tumbleweed -r openSUSE_Tumbleweed -a x86_64 devel:openQA os-autoinst" "does not release further packages after a release failure"
+hasnt "$got" "PRJRESULTS" "does not wait for results after a release failure"
