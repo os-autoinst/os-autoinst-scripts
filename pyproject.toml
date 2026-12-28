@@ -35,7 +35,7 @@ dev = [
     "coverage",
     "gitlint-core",
     "radon",
-    "ruff==0.17.7",
+    "ruff==0.17.8",
     "vulture",
     "ty==1.4.0",
 ]
