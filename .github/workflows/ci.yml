@@ -23,7 +23,7 @@ jobs:
           sudo apt-get install cpanminus html-xml-utils xmlstarlet
           sudo cpanm -n -M https://cpan.metacpan.org --installdeps .
       - name: unit- and integration tests
-        run: uv run --locked make test-unit
+        run: uv run --locked make ISOLATE=0 test-unit
 
   style:
     runs-on: ubuntu-latest

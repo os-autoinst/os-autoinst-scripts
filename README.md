@@ -534,6 +534,9 @@ It will be automatically cloned.
     # only a few functions from openqa-label-known-issues so far
     make test
 
+Unit test targets run under `unshare -r -n` to isolate network access. On hosts
+without unprivileged user namespaces, disable it with `make ISOLATE=0 test`.
+
 #### Style checks
 
     make checkstyle
