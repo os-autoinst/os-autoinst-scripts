@@ -242,7 +242,13 @@ def extract_obscpio(archive: pathlib.Path, target_dir: pathlib.Path) -> None:
     try:
         with pathlib.Path(archive).open("rb") as infile:
             cpio_path = shutil.which("cpio") or "/usr/bin/cpio"
-            subprocess.run([cpio_path, "-idmv"], stdin=infile, cwd=target_dir, capture_output=True, check=True)
+            subprocess.run(
+                [cpio_path, "-idmv", "--no-preserve-owner"],
+                stdin=infile,
+                cwd=target_dir,
+                capture_output=True,
+                check=True,
+            )
     except subprocess.CalledProcessError as e:
         log.exception("cpio failed with exit code %s:", e.returncode)
         if e.stderr:

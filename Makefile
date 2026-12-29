@@ -2,6 +2,12 @@ SH_FILES ?= $(shell file --mime-type $$(git ls-files) test/*.t | sed -n 's/^\(.*
 SH_SHELLCHECK_FILES ?= $(shell file --mime-type * | sed -n 's/^\(.*\):.*text\/x-shellscript.*$$/\1/p')
 PY_FILES ?= $(shell set -o pipefail; file --mime-type $$(git ls-files) | grep -E '.py:|text/x-script\.python|text/x-python' | cut -d: -f1)
 COV_MODULES ?= $(shell grep -hoE 'SourceFileLoader.".[a-z0-9][a-z_0-9]*' tests/*.py | cut -d'"' -f2 | sort -u)
+ISOLATE ?= 1
+ifneq ($(ISOLATE),0)
+UNSHARE := unshare -r -n
+else
+UNSHARE :=
+endif
 # Run tools through the locked uv environment by default; fall back to distribution packages on PATH
 # if uv is missing or cannot be called. Override, e.g. PYTHON_RUN="" RUNNER="" to skip uv.
 UV_AVAILABLE := $(shell uv --version >/dev/null 2>&1 && echo 1)
@@ -48,11 +54,11 @@ test: $(checkstyle_tests) test-unit ## Run style checks and unit tests
 test-unit: test-bash test-python ## Run all unit tests (bash and python)
 
 test-bash: $(BPAN) ## Run bash tests
-	"${PROVE}" -r $(if $v,-v )$(test)
+	$(UNSHARE) "${PROVE}" -r $(if $v,-v )$(test)
 
 .PHONY: test-python
 test-python: ## Run python tests
-	$(PYTHON_RUN) py.test tests
+	$(UNSHARE) $(PYTHON_RUN) py.test tests
 
 test-online: ## Run tests that require online connection
 	dry_run=1 bash -x ./openqa-label-known-issues-multi < ./tests/incompletes
@@ -109,7 +115,7 @@ check-code-health: ## Run code health checks (vulture)
 
 .PHONY: test-with-coverage
 test-with-coverage: ## Run python tests with coverage of the loaded root scripts and the llm-investigate package
-	$(RUNNER) pytest $(foreach m,$(COV_MODULES) openqa_llm_investigate,--cov=$(m)) --cov-report=term-missing tests/
+	$(UNSHARE) $(RUNNER) pytest $(foreach m,$(COV_MODULES) openqa_llm_investigate,--cov=$(m)) --cov-report=term-missing tests/
 
 .PHONY: install-python-deps
 install-python-deps:
