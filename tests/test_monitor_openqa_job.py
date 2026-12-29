@@ -64,26 +64,17 @@ def test_load_job_ids(tmp_path: pathlib.Path, content: str | None, exists: bool,
         assert monitor_job.load_job_ids(str(f)) == expected
 
 
+def test_get_err_msg_includes_stdout_and_stderr() -> None:
+    exc = subprocess.CalledProcessError(1, ["osc"], output="Request:\n  body\n", stderr="detail\n")
+    assert monitor_job.get_err_msg(exc) == "Request:\n  body\ndetail"
+
+
 def test_fetch_job_api() -> None:
     client = MagicMock()
     client.openqa_request.return_value = {"key": "val"}
     res = monitor_job.fetch_job_api(client, "jobs/123", {"follow": 1}, 2)
     assert res == {"key": "val"}
     client.openqa_request.assert_called_once_with("GET", "jobs/123", params={"follow": 1})
-
-
-@pytest.mark.parametrize(
-    ("side_effects", "expected_calls"),
-    [
-        ([Mock(stdout="pkg1\npkg2-test\n"), Mock()], 2),
-        (subprocess.CalledProcessError(1, "ls"), 1),
-        ([Mock(stdout="pkg1\n"), subprocess.CalledProcessError(1, "del")], 2),
-    ],
-)
-def test_delete_packages(mocker: MockerFixture, side_effects: Any, expected_calls: int) -> None:
-    mock_run = mocker.patch("monitor_job.subprocess.run", side_effect=side_effects)
-    monitor_job.delete_packages_from_obs_project("proj", "osc")
-    assert mock_run.call_count == expected_calls
 
 
 def test_extract_comment_ids() -> None:
@@ -190,6 +181,71 @@ def test_main_flow(
     assert exc.value.exit_code == expected_exit
     if expected_skip_reason is not None:
         assert pathlib.Path("job_post_skip_submission").read_text(encoding="utf8") == expected_skip_reason
+
+
+def test_main_flow_keeps_packages_of_other_pipelines(
+    mocker: MockerFixture, monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    pathlib.Path("job_post_skip_submission").write_text("+++ NOTE+++ Only triggering tests from devel:openQA", "utf8")
+    mocker.patch("monitor_job.load_job_ids", return_value=[1])
+    mocker.patch("monitor_job.monitor_single_job", return_value=(1, "failed", "15"))
+    mock_delete = mocker.patch("monitor_job.delete_packages_from_obs_project")
+    mocker.patch("monitor_job.delete_old_comments")
+    mocker.patch("monitor_job.post_comment")
+    mocker.patch("monitor_job.OpenQA_Client")
+
+    with caplog.at_level(logging.INFO), pytest.raises(typer.Exit) as exc:
+        monitor_job.main(obs_package_name="pkg", comment_on_obs="1")
+
+    assert exc.value.exit_code == 0
+    mock_delete.assert_not_called()
+    assert "Not cleaning up 'devel:openQA:testing'" in caplog.text
+
+
+def test_main_flow_logs_cleanup_failure(
+    mocker: MockerFixture, monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    mocker.patch("monitor_job.load_job_ids", return_value=[1])
+    mocker.patch("monitor_job.monitor_single_job", return_value=(1, "failed", "15"))
+    mocker.patch(
+        "monitor_job.delete_packages_from_obs_project",
+        side_effect=subprocess.CalledProcessError(1, ["osc", "rdelete"]),
+    )
+    mocker.patch("monitor_job.delete_old_comments")
+    mocker.patch("monitor_job.post_comment")
+    mocker.patch("monitor_job.OpenQA_Client")
+
+    with caplog.at_level(logging.ERROR), pytest.raises(typer.Exit) as exc:
+        monitor_job.main(obs_package_name="pkg", comment_on_obs="1")
+
+    assert exc.value.exit_code == 0
+    assert "Failed to clean up OBS project 'devel:openQA:testing'" in caplog.text
+    assert pathlib.Path("job_post_skip_submission").read_text(encoding="utf8") == '{"failed_jobs": [1]}'
+
+
+def test_cleanup_staging_project_logs_stderr(
+    mocker: MockerFixture, monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    mocker.patch(
+        "monitor_job.delete_packages_from_obs_project",
+        side_effect=subprocess.CalledProcessError(1, ["osc", "rdelete"], stderr="denied\n"),
+    )
+    with caplog.at_level(logging.ERROR):
+        monitor_job._cleanup_staging_project("devel:openQA:testing", "osc")
+    assert "Failed to clean up OBS project 'devel:openQA:testing': denied" in caplog.text
+
+
+def test_cleanup_staging_project_logs_other_errors(
+    mocker: MockerFixture, monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    mocker.patch("monitor_job.delete_packages_from_obs_project", side_effect=OSError("disk full"))
+    with caplog.at_level(logging.ERROR):
+        monitor_job._cleanup_staging_project("devel:openQA:testing", "osc")
+    assert "Failed to clean up OBS project 'devel:openQA:testing': disk full" in caplog.text
 
 
 @pytest.mark.parametrize(
