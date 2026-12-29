@@ -1766,6 +1766,16 @@ def test_diagnostics_check_commit_status_checks(desc: str, returncode: int, stdo
             True,
         ),
         (
+            "link with build.opensuse.org only in query is not obs check",
+            {"link": "https://evil.example/?build.opensuse.org", "name": "build"},
+            False,
+        ),
+        (
+            "link with build.opensuse.org suffix host is not obs check",
+            {"link": "https://build.opensuse.org.evil.example/package/show/foo", "name": "build"},
+            False,
+        ),
+        (
             "name starting with OBS is obs check",
             {"link": "", "name": "OBS: openQA - 16.0"},
             True,
