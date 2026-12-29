@@ -1216,6 +1216,21 @@ def test_cap_line_lengths_shortens_only_long_lines() -> None:
     assert not llm_investigate._cap_line_lengths("short\n", 5)[1]
 
 
+def test_investigate_keeps_3000_char_analysis_line(mocker: MockerFixture) -> None:
+    mock_post = mocker.patch("llm_investigate.post_comment")
+    mocker.patch("llm_investigate.typer.echo")
+    long_line = "Same group+build: " + "x" * (3000 - len("Same group+build: "))
+    mocker.patch("llm_investigate.analyze_job", return_value=long_line + "\n")
+    client = setup_mock_client(mocker)
+
+    llm_investigate.investigate("123")
+
+    prompt = _prompt_sent(client)
+    assert long_line in prompt
+    assert " [...]" not in prompt
+    assert "Long lines of the failure analysis were shortened" not in mock_post.call_args[0][2]
+
+
 def test_investigate_caps_long_analysis_lines(mocker: MockerFixture) -> None:
     mock_post = mocker.patch("llm_investigate.post_comment")
     mocker.patch("llm_investigate.typer.echo")
@@ -1225,9 +1240,9 @@ def test_investigate_caps_long_analysis_lines(mocker: MockerFixture) -> None:
     llm_investigate.investigate("123")
 
     prompt = _prompt_sent(client)
-    assert f"{'x' * llm_investigate.ANALYSIS_LINE_MAX_CHARS} [...]" in prompt
-    assert "x" * (llm_investigate.ANALYSIS_LINE_MAX_CHARS + 1) not in prompt
-    note = f"Long lines of the failure analysis were shortened to {llm_investigate.ANALYSIS_LINE_MAX_CHARS} characters."
+    assert f"{'x' * 3000} [...]" in prompt
+    assert "x" * 3001 not in prompt
+    note = "Long lines of the failure analysis were shortened to 3000 characters."
     assert note in mock_post.call_args[0][2]
 
 
