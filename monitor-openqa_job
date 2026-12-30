@@ -328,7 +328,12 @@ def main(
         log.warning("%s/t%d", host_val, fid)
 
     # delete packages from staging project in error case as we will not continue submitting those packages
-    delete_packages_from_obs_project(staging_project_val, osc_cmd_str)
+    if pathlib.Path("job_post_skip_submission").exists():
+        # The trigger reports that it did not use the staging project (because it was
+        # still in use by another pipeline) so its contents are not ours to delete
+        log.warning("Not cleaning up '%s' as the trigger did not use it", staging_project_val)
+    else:
+        delete_packages_from_obs_project(staging_project_val, osc_cmd_str)
 
     comment_on_failed_jobs(
         osc_cmd_str=osc_cmd_str,
