@@ -250,10 +250,15 @@ list_packages() {
     local obs_project=$1 output
     # Capture osc output separately so a failed 'osc ls' (e.g. HTTP 5xx, where
     # osc prints "Request:/Headers:" error details to stdout) is not mistaken
-    # for a package list. Only emit real package names on success.
+    # for a package list. A retrying wrapper can still leak error details from
+    # failed attempts before a later attempt succeeds, so filter those too.
     output=$($osc ls "$obs_project") || return $?
     [[ -n $output ]] || return 0
-    printf '%s\n' "$output" | grep -v '\-test$'
+    printf '%s\n' "$output" | awk '
+        /^Request:/ || /^Headers:$/ { next }
+        /^[[:alnum:]_-]+: / { next }
+        NF && !/-test$/ { print }
+    '
 }
 
 delete_packages_from_obs_project() {

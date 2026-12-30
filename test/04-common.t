@@ -2,7 +2,7 @@
 
 source test/init
 
-plan tests 29
+plan tests 31
 
 source ./_common
 
@@ -108,6 +108,14 @@ osc=mock_osc_fail
 try list_packages devel:openQA:testing
 is "$rc" 1 "list_packages propagates osc failure"
 is "$got" "" "list_packages emits no output on osc failure"
+
+mock_osc_retry_leak() {
+    printf '%s\n' "" "Request: https://api.opensuse.org/source/devel:openQA:testing?deleted=0" "Headers:" "date: Tue, 29 Dec 2026 20:26:43 GMT" "server: Apache" "content-type: text/xml" "transfer-encoding: chunked" "" "Request: https://api.opensuse.org/source/devel:openQA:testing?deleted=0" "Headers:" "date: Tue, 29 Dec 2026 20:26:44 GMT" "openQA" "os-autoinst" "openQA-test"
+}
+osc=mock_osc_retry_leak
+try list_packages devel:openQA:testing
+is "$rc" 0 "list_packages tolerates error output from earlier retry attempts"
+is "$got" $'openQA\nos-autoinst' "list_packages drops leaked retry error details"
 
 # openqa-api-get uses default retries
 mock_openqa_cli() {
